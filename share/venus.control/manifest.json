@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "venus.control",
+  "name": "Venus Control",
+  "version": "1.5.0",
+  "author": "itsNintu",
+  "license": "MIT",
+  "description": "Full USB camera controls for Hollyland VenusLiv Air.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Venus Control",
+    "description": "Preview, adjust and frame your camera or recall presets directly in the bar.",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

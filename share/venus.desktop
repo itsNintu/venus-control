@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Name=Venus Control
+Name[da]=Venus Kontrol
+Name[ar]=التحكم في Venus
+Comment=Control your Hollyland VenusLiv Air over USB
+Comment[da]=Styr dit Hollyland VenusLiv Air via USB
+Comment[ar]=تحكم في كاميرا Hollyland VenusLiv Air عبر USB
+Exec=venus panel
+Icon=venus
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=Hollyland;VenusLiv;Air;HollyStudio;Camera;Webcam;USB;
+StartupWMClass=venus
+Actions=Window;
+
+[Desktop Action Window]
+Name=Open resizable window
+Name[da]=Åbn skalerbart vindue
+Name[ar]=فتح نافذة قابلة لتغيير الحجم
+Exec=venus open

@@ -1,0 +1,133 @@
+import QtQuick
+import QtQuick.Controls.Material
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "ui" as Venus
+
+Panel {
+    id: root
+    moduleName: "venus.control"
+    ipcTarget: "venus.control"
+    implicitWidth: button.implicitWidth
+    implicitHeight: button.implicitHeight
+
+    onOpenedChanged: {
+        if (opened) panel.ensureContent()?.begin()
+        else panel.loadedContent?.end()
+    }
+
+    BarIconButton {
+        id: button
+        anchors.fill: parent
+        bar: root.bar
+        iconComponent: Venus.Glyph {
+            name: "webcam"
+            implicitWidth: 24
+            ink: button.active && button.useActiveColor ? button.activeColor : button.foreground
+        }
+        tooltipText: "Venus Control"
+        onPressed: mouseButton => {
+            if (mouseButton === Qt.LeftButton || mouseButton === Qt.RightButton) root.toggle()
+        }
+    }
+
+    KeyboardPanel {
+        id: panel
+        anchorItem: button
+        owner: root
+        bar: root.bar
+        open: root.opened
+        focusTarget: panel.loadedContent
+        yielding: !!panel.loadedContent?.authorizing
+        contentWidth: fittedContentWidth(Style.space(374))
+        contentHeight: fittedContentHeight(loadedContentHeight)
+        padding: Style.space(12)
+
+        content: FocusScope {
+            id: surface
+            implicitHeight: controls.implicitHeight
+            readonly property bool authorizing: backend.authorizing
+            function begin() {
+                controls.resetPanel()
+                backend.begin()
+            }
+            function end() {
+                backend.end()
+                controls.resetPanel()
+            }
+
+            // Use the shell's current popup palette, type and spacing. No
+            // translator or global Qt style is installed in the shell.
+            QtObject {
+                id: theme
+                readonly property color foreground: Commons.Color.popups.text
+                readonly property color background: Commons.Color.popups.background
+                readonly property color accent: Commons.Color.accent
+                readonly property var colors: ({orange: Commons.Color.warning})
+                readonly property int radius: Style.cornerRadius
+                readonly property real scale: Style.effectiveSpacingScale
+                readonly property var font: ({
+                    caption: Style.font.caption, small: Style.font.bodySmall, body: Style.font.body,
+                    title: Style.font.title, display: Style.font.display, large: Style.font.displayLarge
+                })
+            }
+            Commons.Translations {
+                id: strings
+                directory: Qt.resolvedUrl("ui/i18n")
+                readonly property string formatLocale: Commons.I18n.formatLocale
+            }
+            Commons.Translations { id: errors; directory: Qt.resolvedUrl("i18n") }
+            Session {
+                id: backend
+                objectName: "venusSession"
+                demoMode: root.moduleName === "preview"
+                failureText: errors.t("failed")
+                onFrame: url => {
+                    if (url && url === preview.source.toString()) ready()
+                    else preview.source = url
+                }
+            }
+            // Monitor reparents this image exactly as it does the desktop
+            // app's painted preview. Only in-memory JPEG frames are accepted.
+            Image {
+                id: preview
+                objectName: "venusPreview"
+                readonly property bool running: !!backend.values.running && backend.requested && !backend.closing
+                // Loading the next JPEG must not hide the monitor or resize
+                // the card between frames.
+                property bool presented: false
+                readonly property bool live: running && presented
+                readonly property bool configuring: !!backend.values.configuring
+                readonly property string error: backend.values.previewError ?? ""
+                readonly property var videoModes: backend.values.videoModes ?? {current: {}, modes: [], error: ""}
+                function start() { backend.send("start") }
+                function stop() { backend.send("stop") }
+                function setResolution(id) { backend.send("resolution", id) }
+                function refreshModes() { backend.send("modes") }
+                onRunningChanged: if (!running) { presented = false; source = "" }
+                onStatusChanged: {
+                    if (status === Image.Ready) presented = true
+                    if (status === Image.Ready || status === Image.Error) backend.ready()
+                }
+                fillMode: Image.PreserveAspectFit
+                cache: false
+                asynchronous: true
+                retainWhileLoading: true
+            }
+            Venus.CameraPanel {
+                id: controls
+                objectName: "venusControls"
+                anchors.fill: parent
+                focus: true
+                panelMode: true
+                dropdown: true
+                Material.theme: theme.background.hslLightness > 0.5 ? Material.Light : Material.Dark
+                Material.accent: theme.accent
+                Material.background: theme.background
+                Material.foreground: theme.foreground
+                onDismiss: root.close()
+            }
+        }
+    }
+}

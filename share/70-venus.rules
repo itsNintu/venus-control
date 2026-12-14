@@ -1,0 +1,2 @@
+# Access follows the active local seat. Only the VenusLiv Air USB control interface matches.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="3547", ATTRS{idProduct}=="0501", ENV{ID_USB_INTERFACE_NUM}=="04", TAG+="uaccess"
