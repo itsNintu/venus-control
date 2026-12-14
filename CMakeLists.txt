@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(venus VERSION 1.5.0 LANGUAGES CXX)
+project(venus VERSION 1.6.0 LANGUAGES CXX)
 option(VENUS_OMARCHY_BAR "Install the native Omarchy bar widget" ON)
 
 set(CMAKE_CXX_STANDARD 17)

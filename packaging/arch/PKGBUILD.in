@@ -1,0 +1,33 @@
+pkgname=venus-control
+pkgver=@VERSION@
+pkgrel=1
+url='https://github.com/itsNintu/venus-control'
+pkgdesc='Native USB controls for Hollyland VenusLiv Air with an optional Omarchy bar widget'
+arch=('x86_64')
+license=('MIT')
+options=('!debug' '!lto')
+depends=('glibc' 'libgcc' 'libstdc++' 'libglvnd' 'hicolor-icon-theme' 'qt6-base>=6.12' 'qt6-declarative' 'qt6-multimedia' 'qt6-svg' 'qt6-wayland')
+optdepends=('omarchy: native top bar controls' 'acl: USB access for the current connection' 'polkit: desktop permissions dialog')
+makedepends=('cmake' 'gcc' 'make' 'linux-api-headers')
+checkdepends=('dbus' 'ttf-jetbrains-mono-nerd')
+source=("$url/releases/download/v$pkgver/venus-$pkgver-source.tar.gz")
+sha256sums=('@SHA256@')
+
+build() {
+    cd "$srcdir/venus"
+    export CXXFLAGS="$CXXFLAGS -ffile-prefix-map=$srcdir=/build"
+    bin/build
+}
+
+check() {
+    cd "$srcdir/venus"
+    QT_QPA_PLATFORM=offscreen dbus-run-session -- ctest --test-dir build --output-on-failure
+}
+
+package() {
+    cd "$srcdir/venus"
+    DESTDIR="$pkgdir" cmake --install build --prefix /usr
+    local doc="$pkgdir/usr/share/doc/$pkgname"
+    install -Dm644 -t "$doc" README.md AGENTS.md LICENSE
+    cp -R .agents docs "$doc/"
+}

@@ -28,3 +28,7 @@ build/venus --demo
 ## Local installation
 
 For an intended per-user deployment, `cmake --install build --prefix "$HOME/.local"` installs the app and runs bar setup when the widget is enabled. To inspect staged files without changing the desktop, use `DESTDIR="$(mktemp -d)" cmake --install build --prefix /usr`. Work on the source checkout and let the build generate the versioned widget.
+
+## Arch releases
+
+Set the same version in `CMakeLists.txt`, the widget manifest and the README download links. After committing, run `packaging/arch/prepare` to export the committed source and matching PKGBUILD into `dist/`. Run `makepkg` there as a regular user. Check the packaged CLI in demo mode, the widget manifest and the checksums before publishing. Include only the tracked demo screenshots.
