@@ -1,0 +1,4 @@
+interface:
+  display_name: "Venus Camera Controls"
+  short_description: "Develop and test VenusLiv Air USB controls"
+  default_prompt: "Use $venus-camera to check how a camera setting travels from a request to verified readback using the demo."

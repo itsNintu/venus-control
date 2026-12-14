@@ -1,0 +1,4 @@
+interface:
+  display_name: "Venus Panel"
+  short_description: "Check the shared Qt camera panel and Omarchy dropdown"
+  default_prompt: "Use $venus-panel to check framing and keyboard navigation in both camera panel layouts."
