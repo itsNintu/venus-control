@@ -190,4 +190,4 @@ Run `bin/test` before submitting a change. An [example Arch Linux test workflow]
 
 ## License
 
-Venus Control is released under the [MIT license](LICENSE). It includes Omarchy template code and [Pixelarticons](https://pixelarticons.com/) under the same license. This is an independent project with no affiliation to Hollyland.
+Venus Control is released under the [MIT license](LICENSE). The starter files from the Omarchy app templates (Omacut, Monologue and other Omarchy apps) are copyright David Heinemeier Hansson. [Pixelarticons](https://pixelarticons.com/) is copyright 2019 Gerrit Halfmann. Both are included under the same MIT license. This is an independent project with no affiliation to Hollyland.
