@@ -31,6 +31,12 @@ Panel {
             name: "webcam"
             implicitWidth: 24
             ink: button.active && button.useActiveColor ? button.activeColor : button.foreground
+            // Keep the icon's padding when Omarchy measures the artwork.
+            Rectangle { anchors.fill: parent; color: "transparent" }
+            // Filter the original pixel grid at fractional display scales.
+            layer.enabled: true
+            layer.textureSize: Qt.size(width, height)
+            layer.smooth: true
         }
         tooltipText: "Venus Control"
         onPressed: mouseButton => {

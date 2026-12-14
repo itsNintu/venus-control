@@ -18,11 +18,11 @@ Have another Hollyland camera? [Request support for your model](https://github.c
 
 ### Arch Linux and Omarchy
 
-Download the [x86-64 package](https://github.com/itsNintu/venus-control/releases/download/v1.6.0/venus-control-1.6.0-1-x86_64.pkg.tar.zst) and [SHA256SUMS](https://github.com/itsNintu/venus-control/releases/download/v1.6.0/SHA256SUMS) from the [1.6.0 release](https://github.com/itsNintu/venus-control/releases/tag/v1.6.0). In the download directory, verify the package, then install it.
+Download the [x86-64 package](https://github.com/itsNintu/venus-control/releases/download/v1.6.1/venus-control-1.6.1-1-x86_64.pkg.tar.zst) and [SHA256SUMS](https://github.com/itsNintu/venus-control/releases/download/v1.6.1/SHA256SUMS) from the [1.6.1 release](https://github.com/itsNintu/venus-control/releases/tag/v1.6.1). In the download directory, verify the package, then install it.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./venus-control-1.6.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./venus-control-1.6.1-1-x86_64.pkg.tar.zst
 venus
 ```
 
@@ -38,7 +38,7 @@ On Arch, install the build dependencies with
 sudo pacman -S --needed git base-devel cmake linux-api-headers dbus qt6-base qt6-declarative qt6-multimedia-ffmpeg qt6-svg qt6-wayland
 ```
 
-Build and test the current source as your normal user. The test suite runs offscreen against simulated devices. To reproduce the packaged release, add `--branch v1.6.0` to the clone command.
+Build and test the current source as your normal user. The test suite runs offscreen against simulated devices. To reproduce the packaged release, add `--branch v1.6.1` to the clone command.
 
 ```sh
 git clone https://github.com/itsNintu/venus-control.git
