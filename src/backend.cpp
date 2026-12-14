@@ -151,6 +151,10 @@ void Backend::scan(bool force) {
         devices.append(Device{{}, {}, "example", "Demo"});
     else
         devices = Device::discover();
+    // Keep a manually opened diagnostic window usable while waiting for
+    // its first device. A failed HID read is not a physical removal.
+    const bool removed = hadCamera && devices.isEmpty();
+    hadCamera = !simulation && !devices.isEmpty();
     const auto next = devices.size() == 1 ? devices.first() : Device{};
     bool same = device == next;
     if (same && !force && online())
@@ -170,6 +174,8 @@ void Backend::scan(bool force) {
                                       : tr("Connect one VenusLiv Air at a time.");
         lastMessage.clear();
         emit changed();
+        if (removed)
+            emit unplugged();
         return;
     }
     submit({});

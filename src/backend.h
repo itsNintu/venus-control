@@ -66,6 +66,7 @@ public:
 
 signals:
     void cameraChanged();
+    void unplugged();
     void changed();
 
 private:
@@ -86,7 +87,7 @@ private:
     QJsonObject state, request, queued;
     QProcess authorization;
     int action = 0;
-    bool simulation, working = false, pendingScan = false;
+    bool simulation, working = false, pendingScan = false, hadCamera = false;
     QFileSystemWatcher watcher;
     QTimer debounce;
     QFutureWatcher<Result> task;

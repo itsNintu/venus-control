@@ -10,6 +10,8 @@ Control a **Hollyland VenusLiv Air** over USB on Linux. Adjust exposure and colo
 
 The first supported model is the **VenusLiv Air**, USB ID `3547:0501`. This independent project was tested on Omarchy with camera firmware `3.2.8.05`. Connect one Air at a time using its power adapter and the USB 3.0 data port. Camera controls work offline. The optional firmware check contacts Hollyland only when you request it.
 
+**Automatic USB detection** is available in the current source build. The Omarchy icon appears when the Air connects, including at login. Unplugging the camera dismisses its controls and hides the icon. Connecting it leaves the preview off and keeps your current window focused. The shell watches device events. Venus has no always-running camera process. The 1.5.0 package predates this change.
+
 Have another Hollyland camera? [Request support for your model](https://github.com/itsNintu/venus-control/issues/new?template=camera-support.md). The USB control protocol can vary by model. Please include the model name, firmware version and USB vendor/product ID. Keep serial numbers and raw USB traffic private.
 
 ## Install
@@ -36,10 +38,10 @@ On Arch, install the build dependencies with
 sudo pacman -S --needed git base-devel cmake linux-api-headers dbus qt6-base qt6-declarative qt6-multimedia-ffmpeg qt6-svg qt6-wayland
 ```
 
-Build and test the release as your normal user. The test suite runs offscreen against simulated devices.
+Build and test the current source as your normal user. The test suite runs offscreen against simulated devices. To reproduce the packaged release, add `--branch v1.5.0` to the clone command.
 
 ```sh
-git clone --branch v1.5.0 --depth 1 https://github.com/itsNintu/venus-control.git
+git clone https://github.com/itsNintu/venus-control.git
 cd venus-control
 bin/test
 cmake --install build --prefix "$HOME/.local"
@@ -186,7 +188,7 @@ Use `venus --help` for all commands. In JSON, `cur` is a zero-based index for co
 
 Bug reports and patches are welcome. Please include your Linux distribution, desktop, Venus Control version and steps to reproduce the problem. Review any screenshots and logs for private information before sharing them.
 
-Run `bin/test` before submitting a change. An [example Arch Linux test workflow](docs/ci/test.yml) is included for maintainers. The [USB implementation notes](docs/usb.md) describe the supported fields, privacy boundaries and how the app verifies edits. For additional camera models, start with a compatibility report so support can be tested against the right hardware.
+Run `bin/test` before submitting a change. The [development guide](AGENTS.md) covers the shared panel and camera backend. An [example Arch Linux test workflow](docs/ci/test.yml) is included for maintainers. The [USB implementation notes](docs/usb.md) describe the supported fields, privacy boundaries and how the app verifies edits. For additional camera models, start with a compatibility report so support can be tested against the right hardware.
 
 ## License
 

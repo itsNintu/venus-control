@@ -133,3 +133,12 @@ if(VENUS_OMARCHY_BAR)
              "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_COMMAND}")
   endif()
 endif()
+
+# Quickshell is optional on other desktops. Test its real directory watcher
+# when installed, using synthetic seat entries in a private runtime.
+find_program(QUICKSHELL_PROGRAM quickshell)
+if(VENUS_OMARCHY_BAR AND QUICKSHELL_PROGRAM)
+  add_test(NAME usb_presence COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/usb-presence.sh
+    ${CMAKE_CURRENT_SOURCE_DIR}/share/venus.control/UsbPresence.qml "${QUICKSHELL_PROGRAM}")
+  set_tests_properties(usb_presence PROPERTIES TIMEOUT 20)
+endif()

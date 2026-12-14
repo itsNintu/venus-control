@@ -18,7 +18,7 @@ entry_point() {
 }
 original=$(entry_point)
 [[ -f "$build/venus.control/$original" ]]
-for file in src/CameraPanel.qml src/Pixelarticons.js share/venus.control/Panel.qml share/venus.control/Model.js src/i18n/en.json; do
+for file in src/CameraPanel.qml src/Pixelarticons.js share/venus.control/Panel.qml share/venus.control/UsbPresence.qml share/venus.control/Model.js src/i18n/en.json; do
   cp "$project/$file" prior
   printf '\n' >>"$project/$file"
   changed=$(entry_point)

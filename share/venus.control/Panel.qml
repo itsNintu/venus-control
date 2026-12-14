@@ -9,12 +9,18 @@ Panel {
     id: root
     moduleName: "venus.control"
     ipcTarget: "venus.control"
-    implicitWidth: button.implicitWidth
-    implicitHeight: button.implicitHeight
+    readonly property bool available: moduleName === "preview" || usb.connected
+    visible: available
+    readonly property var sessionContent: panel.loadedContent
+    implicitWidth: available ? button.implicitWidth : 0
+    implicitHeight: available ? button.implicitHeight : 0
+    UsbPresence { id: usb; active: root.moduleName !== "preview" }
+    onAvailableChanged: if (!available && opened) close()
 
     onOpenedChanged: {
+        if (opened && !available) { close(); return }
         if (opened) panel.ensureContent()?.begin()
-        else panel.loadedContent?.end()
+        else root.sessionContent?.end()
     }
 
     BarIconButton {
@@ -39,7 +45,7 @@ Panel {
         bar: root.bar
         open: root.opened
         focusTarget: panel.loadedContent
-        yielding: !!panel.loadedContent?.authorizing
+        yielding: !!root.sessionContent?.authorizing
         contentWidth: fittedContentWidth(Style.space(374))
         contentHeight: fittedContentHeight(loadedContentHeight)
         padding: Style.space(12)
@@ -61,15 +67,17 @@ Panel {
             // translator or global Qt style is installed in the shell.
             QtObject {
                 id: theme
-                readonly property color foreground: Commons.Color.popups.text
-                readonly property color background: Commons.Color.popups.background
+                readonly property var popupColors: Commons.Color.popups
+                readonly property var typeSizes: Style.font
+                readonly property color foreground: popupColors.text
+                readonly property color background: popupColors.background
                 readonly property color accent: Commons.Color.accent
                 readonly property var colors: ({orange: Commons.Color.warning})
                 readonly property int radius: Style.cornerRadius
                 readonly property real scale: Style.effectiveSpacingScale
                 readonly property var font: ({
-                    caption: Style.font.caption, small: Style.font.bodySmall, body: Style.font.body,
-                    title: Style.font.title, display: Style.font.display, large: Style.font.displayLarge
+                    caption: typeSizes.caption, small: typeSizes.bodySmall, body: typeSizes.body,
+                    title: typeSizes.title, display: typeSizes.display, large: typeSizes.displayLarge
                 })
             }
             Commons.Translations {

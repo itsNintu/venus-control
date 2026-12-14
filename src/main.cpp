@@ -56,6 +56,7 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     Backend backend(app.arguments().contains("--demo"));
+    QObject::connect(&backend, &Backend::unplugged, &app, &QCoreApplication::quit);
     Preview preview(backend);
 
     QQmlApplicationEngine engine;

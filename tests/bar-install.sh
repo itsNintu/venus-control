@@ -36,7 +36,7 @@ case "$1 $2" in
     entry=$(sed -nE 's|.*"barWidget" *: *"(widget-[a-f0-9]{16}/Panel.qml)".*|\1|p' "$3/manifest.json")
     [[ -n "$entry" && -f "$3/$entry" ]]
     dir="$3/${entry%/*}"
-    [[ -f "$dir/Model.js" && -f "$dir/Session.qml" && -f "$dir/i18n/en.json" ]]
+    [[ -f "$dir/Model.js" && -f "$dir/Session.qml" && -f "$dir/UsbPresence.qml" && -f "$dir/i18n/en.json" ]]
     [[ -f "$dir/ui/CameraPanel.qml" && -f "$dir/ui/i18n/en.json" && ! -e "$dir/ui/Main.qml" ]] ;;
   'bar put')
     [[ "$*" == 'bar put venus.control --section right --before omarchy.audio' ]]
