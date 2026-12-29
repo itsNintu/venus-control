@@ -30,7 +30,7 @@ Firmware 3.2.8.05 reported unavailable controls using `enable` 0 or 98 and unsup
 
 ## Camera power
 
-The Air uses a separate 12 V supply. No USB command for startup, shutdown or camera standby has been verified on firmware 3.2.8.05. Linux can suspend the idle USB interface while the camera remains powered. See the [manufacturer’s instructions for the physical power button](https://download.hollyland.com/User_manual/VenusLiv%20Air/VenusLiv%20Air%20-%20Quick%20Guide%20%E3%80%90English%E3%80%91.pdf#page=11).
+The Air uses a separate 12 V supply. No USB command for startup, shutdown or camera standby has been verified on firmware 3.2.8.05. Linux can suspend the idle USB interface while the camera remains powered. See the [manufacturer’s instructions for the physical power button](https://download.hollyland.com/User_manual/VenusLiv%20Air/VenusLiv%20Air%20-%20User%20Manual%20%E3%80%90English%E3%80%91.pdf#page=9).
 
 ## Firmware checks
 
