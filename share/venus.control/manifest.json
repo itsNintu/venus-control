@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "venus.control",
   "name": "Venus Control",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "itsNintu",
   "license": "MIT",
   "description": "Full USB camera controls for Hollyland VenusLiv Air.",

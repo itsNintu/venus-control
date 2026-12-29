@@ -1,6 +1,6 @@
 [package]
 name = "venusctl"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 description = "USB camera control and live preview for the Hollyland VenusLiv Air on Linux"
 repository = "https://github.com/itsNintu/venus-control"
