@@ -131,7 +131,7 @@ fn mix(first: u8, second: u8, part: u16) -> u8 {
 
 // Make each output sample from the two nearest it across and down, as a
 // screen does when it draws a picture smaller. A plane of the same size is a
-// copy and one of twice the size an exact average.
+// copy, and one of twice the size the average of each four to within a level.
 fn blend(
     plane: &[u8],
     stride: usize,
@@ -154,6 +154,22 @@ fn blend(
         for (value, &(first, part)) in row.iter_mut().zip(&columns) {
             *value = mix(level[first], level[first + 1], part);
         }
+    }
+}
+
+// What pads a luma plane out to whole chroma samples is no part of the
+// picture, and a decoder leaves there whatever it had. It is compressed
+// together with the picture's last column and row all the same, so it is
+// given their shades, the way a compressor fills the rest of its blocks.
+fn edged(luma: &mut [u8], stride: usize, size: (usize, usize)) {
+    let (width, height) = size;
+    for row in luma.chunks_exact_mut(stride).take(height) {
+        let last = row[width - 1];
+        row[width..].fill(last);
+    }
+    let (picture, below) = luma.split_at_mut(height * stride);
+    for row in below.chunks_exact_mut(stride) {
+        row.copy_from_slice(&picture[(height - 1) * stride..]);
     }
 }
 
@@ -255,7 +271,9 @@ impl Transcoder {
             height,
             subsamp: header.subsamp,
         };
+        let (wide, tall) = (planes.y_width(), planes.y_height());
         decoder.decompress_to_yuv(data, planes).ok()?;
+        edged(&mut self.pixels[..wide * tall], wide, (width, height));
         let size = self.trim((width, height), header.subsamp, need)?;
         Some((size, header.subsamp))
     }
@@ -1192,6 +1210,17 @@ mod tests {
             colour[0] > 245 && colour[1] < 12 && colour[2] < 12,
             "{colour:?}"
         );
+        // The same red from corner to corner when the planes are first
+        // brought down to the size shown.
+        let frame = decoded(transcoder.frame(&fmt, &nv12, (1176, 662)).unwrap());
+        assert_eq!((frame.width, frame.height), (1176, 662));
+        for (x, y) in [(0, 0), (1175, 0), (588, 331), (0, 661), (1175, 661)] {
+            let colour = pixel(&frame, x, y);
+            assert!(
+                colour[0] > 245 && colour[1] < 12 && colour[2] < 12,
+                "{colour:?} at {x}, {y}"
+            );
+        }
 
         fmt.pixelformat = v4l2::YUYV;
         fmt.bytesperline = 3840;
@@ -1384,6 +1413,71 @@ mod tests {
                     close(seen, colour),
                     "{source:?} for {want:?}: {seen:?} for {colour:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_of_odd_size_keeps_its_edges() {
+        // Three samples in rows of four, and two rows of three.
+        let mut luma = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9];
+        edged(&mut luma, 4, (3, 2));
+        assert_eq!(luma, [1, 2, 3, 3, 4, 5, 6, 6, 4, 5, 6, 6]);
+        let mut whole = [1, 2, 3, 4];
+        edged(&mut whole, 2, (2, 2));
+        assert_eq!(whole, [1, 2, 3, 4]);
+
+        let mut transcoder = Transcoder::new().unwrap();
+        let apart = |seen: [u8; 3], colour: [u8; 3]| {
+            seen.iter().zip(colour).map(|(a, b)| a.abs_diff(b)).max()
+        };
+        // A frame 424 samples wide ends in half a block of colour, and the
+        // decoder leaves the other half out. At three eighths the picture is
+        // 159 wide and its luma plane 160.
+        for subsamp in [Subsamp::Sub2x2, Subsamp::Sub2x1, Subsamp::Sub4x1] {
+            let frame = sample(424, 240, QUARTERS[0], subsamp);
+            let fmt = format(424, 240, v4l2::MJPEG);
+            let (size, _) = transcoder.planes(&fmt, &frame, (159, 90)).unwrap();
+            assert_eq!(size, (159, 90));
+            for row in transcoder.pixels[..160 * 90].as_chunks::<160>().0 {
+                assert_eq!(row[159], row[158], "{subsamp:?}");
+            }
+            let picture = decoded(transcoder.frame(&fmt, &frame, (159, 90)).unwrap());
+            assert_eq!((picture.width, picture.height), (159, 90));
+            for y in 0..90 {
+                let off = apart(pixel(&picture, 158, y), pixel(&picture, 80, y));
+                assert!(off < Some(3), "{subsamp:?}: {off:?} at row {y}");
+            }
+        }
+        // 1080 rows end in half a block of colour too. At three eighths the
+        // picture has 405 rows and its luma plane 406, where the decoder
+        // leaves a row from further up the frame.
+        let (light, dark) = ([200u8; 3], [90u8; 3]);
+        let rows = [light.repeat(1920 * 1072), dark.repeat(1920 * 8)].concat();
+        let image = Image {
+            pixels: &rows[..],
+            width: 1920,
+            pitch: 1920 * 3,
+            height: 1080,
+            format: PixelFormat::RGB,
+        };
+        for subsamp in [Subsamp::Sub2x2, Subsamp::Sub1x2] {
+            let frame = turbojpeg::compress(image, 90, subsamp).unwrap();
+            let fmt = format(1920, 1080, v4l2::MJPEG);
+            let (size, _) = transcoder.planes(&fmt, &frame, (640, 360)).unwrap();
+            assert_eq!(size, (720, 405));
+            let luma = &transcoder.pixels[..720 * 406];
+            assert!(
+                luma[405 * 720..] == luma[404 * 720..405 * 720],
+                "{subsamp:?}"
+            );
+            let picture = decoded(transcoder.frame(&fmt, &frame, (640, 360)).unwrap());
+            assert_eq!((picture.width, picture.height), (720, 405));
+            for y in 402..405 {
+                for x in [0, 360, 719] {
+                    let off = apart(pixel(&picture, x, y), dark);
+                    assert!(off < Some(3), "{subsamp:?}: {off:?} at {x}, {y}");
+                }
             }
         }
     }
