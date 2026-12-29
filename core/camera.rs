@@ -182,6 +182,17 @@ pub fn describe(data: &[Value]) -> Value {
     result
 }
 
+// The whole number in a line of text, or 0, as `QByteArray::toInt` reads
+// one: the blanks around it and whatever follows a NUL do not count.
+fn number(bytes: &[u8]) -> i32 {
+    let line = device::trimmed(bytes);
+    let digits = device::trimmed(line.split(|&byte| byte == 0).next().unwrap_or_default());
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
 pub fn details(device: &Device) -> Value {
     let mut channel = Hid::new();
     let mut info = json::object();
@@ -207,10 +218,7 @@ pub fn details(device: &Device) -> Value {
     if let Ok(speed) = File::open(format!("/sys/class/video4linux/{node}/device/../speed")) {
         let mut bytes = Vec::new();
         let _ = speed.take(12).read_to_end(&mut bytes);
-        let mbps = std::str::from_utf8(device::trimmed(&bytes))
-            .ok()
-            .and_then(|text| text.parse::<i32>().ok())
-            .unwrap_or(0);
+        let mbps = number(&bytes);
         if mbps > 0 && mbps <= 100000 {
             json::set(&mut info, "mbps", Value::from(mbps));
         }
@@ -489,6 +497,57 @@ mod tests {
             demo(&json!({}), &controls::change(&state, "zoom", 2.0, -1)).error,
             refused("zoom")
         );
+    }
+
+    // The link speed is a number in a line of text, read as Qt read it.
+    #[test]
+    fn speeds_read_as_the_original_did() {
+        for (line, speed) in [
+            (&b"5000\n"[..], 5000),
+            (b"480", 480),
+            (b" 5000 ", 5000),
+            (b"5000\r\n", 5000),
+            (b"\x0b12\x0c", 12),
+            (b"+480", 480),
+            (b"0480", 480),
+            (b"000000000012", 12),
+            (b"-1", -1),
+            (b"100001", 100_001),
+            (b"2147483647", i32::MAX),
+            (b"-2147483648", i32::MIN),
+            (b"2147483648", 0),
+            (b"-2147483649", 0),
+            (b"99999999999", 0),
+            (b"", 0),
+            (b"   ", 0),
+            (b"+", 0),
+            (b"- 1", 0),
+            (b"++1", 0),
+            (b"1.5", 0),
+            (b"1e3", 0),
+            (b"0x10", 0),
+            (b"1 000", 0),
+            (b"5,000", 0),
+            (b"12\n34", 0),
+            (b"5000Mbps", 0),
+            (b"12\xc2\xa0", 0),
+            (b"\xef\xbc\x91", 0),
+            // A NUL ends the number and hides the rest.
+            (b"480\0", 480),
+            (b"480\0junk", 480),
+            (b"480 \0x", 480),
+            (b"480\t\n\0", 480),
+            (b"-12\0", -12),
+            (b"48\x000", 48),
+            (b"480\0\xff", 480),
+            (b"\x00480", 0),
+            (b" \x00480", 0),
+            (b"-\0", 0),
+            (b"4 8\0", 0),
+            (b"480 x\0", 0),
+        ] {
+            assert_eq!(number(line), speed, "{line:?}");
+        }
     }
 
     #[test]

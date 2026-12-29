@@ -1,7 +1,7 @@
 //! Three named presets per camera, kept as files the user can read.
 
 use crate::{
-    controls,
+    controls, device,
     i18n::tr,
     json::{self, Q},
 };
@@ -9,36 +9,115 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     env,
-    ffi::{CString, OsString},
+    ffi::{CString, OsStr, OsString},
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{OpenOptionsExt, PermissionsExt},
+        },
     },
     path::{Path, PathBuf},
-    process,
 };
 
-// Where Qt keeps the settings of the application named "venus".
-fn config() -> OsString {
-    let mut root = env::var_os("XDG_CONFIG_HOME")
-        .filter(|folder| folder.as_bytes().first() == Some(&b'/'))
-        .unwrap_or_else(|| {
-            let mut home = env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .unwrap_or_else(|| "/".into());
-            home.push("/.config");
-            home
-        });
-    root.push("/venus");
-    root
+// A path as `QDir::cleanPath` leaves it: without "." parts, doubled or
+// closing slashes, and with each ".." taken out along with the folder
+// before it. Qt's own steps are kept, since they leave a second slash
+// behind here and there: after the root when parts before more slashes are
+// taken out, and after a ".." with nothing left to take out.
+fn clean(path: &[u8]) -> Vec<u8> {
+    let (size, rooted) = (path.len(), usize::from(path.starts_with(b"/")));
+    // The length of the part which starts here, if that is "." or "..".
+    let dots = |at: usize| {
+        let part = path[at..].split(|&byte| byte == b'/').next();
+        part.filter(|part| matches!(*part, b"." | b".."))
+            .map_or(0, <[u8]>::len)
+    };
+    // Nothing changes before the first part or slash which has to go.
+    let (mut at, mut parted) = (rooted, true);
+    while at < size && !(parted && dots(at) > 0) {
+        if parted && path[at] == b'/' && at > 0 {
+            at -= 1;
+            break;
+        }
+        parted = path[at] == b'/';
+        at += 1;
+    }
+    let (mut tidy, mut floor) = (path[..at].to_vec(), rooted);
+    while at < size {
+        if path[at] == b'/' {
+            tidy.push(b'/');
+            while at < size && path[at] == b'/' {
+                at += 1;
+            }
+        }
+        match dots(at) {
+            0 => {
+                let part = path[at..].split(|&byte| byte == b'/').next();
+                tidy.extend_from_slice(part.unwrap_or_default());
+                at += part.map_or(0, <[u8]>::len);
+            }
+            2 if tidy.len() == floor => {
+                // Nothing is left to take out, so this one stays and
+                // nothing after it gets above it.
+                tidy.extend_from_slice(b"..");
+                at += 2;
+                if at < size {
+                    tidy.push(b'/');
+                    at += 1;
+                }
+                floor = tidy.len();
+            }
+            dots => {
+                if dots == 2 {
+                    tidy.truncate(tidy.len().saturating_sub(1).max(floor));
+                    while tidy.len() > floor && !tidy.ends_with(b"/") {
+                        tidy.pop();
+                    }
+                }
+                at += dots;
+                while at < size && tidy.len() > floor && tidy.ends_with(b"/") {
+                    tidy.pop();
+                }
+                if tidy.len() == floor {
+                    at = size.min(at + 1);
+                    while rooted == 0 && at < size && path[at] == b'/' {
+                        at += 1;
+                    }
+                }
+            }
+        }
+    }
+    if tidy.is_empty() && size > 0 {
+        tidy.push(b'.');
+    }
+    if tidy.len() > 1 && tidy.ends_with(b"/") {
+        tidy.pop();
+    }
+    tidy
+}
+
+// Where Qt keeps the settings of the application named "venus", given the
+// XDG_CONFIG_HOME and HOME of the environment.
+fn config(folder: &[u8], home: &[u8]) -> String {
+    let (folder, home) = (device::text(folder), device::text(home));
+    if folder.starts_with('/') {
+        return folder + "/venus";
+    }
+    let home = clean(if home.is_empty() { "/" } else { &home }.as_bytes());
+    String::from_utf8_lossy(&home).into_owned() + "/.config/venus"
 }
 
 pub fn path(serial: &str, slot: i32, base: Option<&Path>) -> PathBuf {
+    let variable = |name| env::var_os(name).unwrap_or_default().into_vec();
     let mut file = base
         .filter(|base| !base.as_os_str().is_empty())
-        .map_or_else(config, |base| base.as_os_str().to_owned());
+        .map_or_else(
+            || config(&variable("XDG_CONFIG_HOME"), &variable("HOME")).into(),
+            |base| base.as_os_str().to_owned(),
+        );
     let id: String = Sha256::digest(serial)
         .iter()
         .take(8)
@@ -64,6 +143,9 @@ fn reason(error: &io::Error) -> String {
 }
 
 pub fn read(file: &Path) -> Result<Value, String> {
+    if file.as_os_str().is_empty() {
+        return Err("No file name specified".into());
+    }
     let input = File::open(file).map_err(|error| reason(&error))?;
     let size = |input: &File| input.metadata().map_or(0, |about| about.len());
     if input.metadata().is_ok_and(|about| about.is_dir()) {
@@ -84,11 +166,156 @@ pub fn read(file: &Path) -> Result<Value, String> {
     Ok(doc)
 }
 
-fn writable(path: &Path) -> bool {
+// Whether the user may do this with the file, as `access` answers it.
+fn may(path: &Path, how: libc::c_int) -> bool {
     CString::new(path.as_os_str().as_bytes()).is_ok_and(|name| {
         // SAFETY: `name` is a terminated string which outlives the call.
-        unsafe { libc::access(name.as_ptr(), libc::W_OK) == 0 }
+        unsafe { libc::access(name.as_ptr(), how) == 0 }
     })
+}
+
+// The folder a file is in, going by its whole and tidied name alone as
+// Qt does.
+fn folder(file: &[u8]) -> Vec<u8> {
+    let mut whole = Vec::new();
+    if !file.starts_with(b"/") {
+        whole = env::current_dir().map_or(whole, |here| here.into_os_string().into_vec());
+    }
+    if file != b"." {
+        if !whole.is_empty() && !whole.ends_with(b"/") {
+            whole.push(b'/');
+        }
+        whole.extend_from_slice(file);
+    }
+    let mut tidy = clean(&whole);
+    if !whole.ends_with(b"/") {
+        match tidy.iter().rposition(|&byte| byte == b'/') {
+            Some(at) => tidy.truncate(at.max(1)),
+            None => tidy = b".".to_vec(),
+        }
+    }
+    tidy
+}
+
+// What a save replaces: the file itself or what it links to. Qt follows
+// the links by name, whatever the folders on the way really are, reads
+// those names as text, and keeps to the first link after 128 of them.
+fn target(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().as_bytes().to_vec();
+    for hop in 1.. {
+        let Ok(link) = fs::read_link(OsStr::from_bytes(&name)) else {
+            break;
+        };
+        if hop == 128 {
+            return file.to_owned();
+        }
+        let link = device::text(link.as_os_str().as_bytes());
+        name = clean(&if link.starts_with('/') {
+            link.into_bytes()
+        } else {
+            [&folder(&name), &b"/"[..], link.as_bytes()].concat()
+        });
+    }
+    OsString::from_vec(name).into()
+}
+
+// A spare name next to a file, as Qt makes them up: six random letters
+// after a dot.
+fn spare(target: &Path) -> PathBuf {
+    let mut letters = [0u8; 6];
+    // SAFETY: the buffer is as long as stated.
+    unsafe { libc::getrandom(letters.as_mut_ptr().cast(), letters.len(), 0) };
+    let letters = letters.map(|drawn| {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[usize::from(drawn) % 52]
+    });
+    let name = [target.as_os_str().as_bytes(), &b"."[..], &letters[..]].concat();
+    OsString::from_vec(clean(&name)).into()
+}
+
+// The file to fill. It has no name until it is whole where the system can
+// keep one so, which Qt asks for first, and a spare name elsewhere.
+fn fresh(target: &Path, mode: u32, nameless: bool) -> io::Result<(File, Option<PathBuf>)> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(mode);
+    if nameless {
+        let name = spare(target);
+        let folder = name
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty());
+        match options
+            .clone()
+            .custom_flags(libc::O_TMPFILE)
+            .open(folder.unwrap_or(Path::new(".")))
+        {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EISDIR)) => {
+            }
+            opened => return Ok((opened?, None)),
+        }
+    }
+    let mut taken = io::Error::from_raw_os_error(libc::EEXIST);
+    for _ in 0..16 {
+        let name = spare(target);
+        match options.clone().create_new(true).open(&name) {
+            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => taken = error,
+            opened => return Ok((opened?, Some(name))),
+        }
+    }
+    Err(taken)
+}
+
+// Give a file without a name one.
+fn link(output: &File, name: &Path) -> io::Result<()> {
+    let from = CString::new(format!("/proc/self/fd/{}", output.as_raw_fd()))?;
+    let to = CString::new(name.as_os_str().as_bytes())?;
+    // SAFETY: both names are terminated strings which outlive the call.
+    let linked = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    };
+    if linked == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+// Fill a new file and give it the place of the old one, all of it or none.
+// It is private until it takes over the permissions the old one leaves.
+fn install(target: &Path, mode: Option<u32>, data: &[u8], nameless: bool) -> Result<(), String> {
+    let (mut output, mut name) =
+        fresh(target, mode.map_or(0o666, |_| 0o600), nameless).map_err(|error| reason(&error))?;
+    if let Some(mode) = mode {
+        let _ = output.set_permissions(Permissions::from_mode(mode));
+    }
+    let named = |error: io::Error| reason(&error);
+    let saved = output.write_all(data).map_err(named).and_then(|()| {
+        let _ = output.sync_data();
+        if name.is_none() {
+            match link(&output, target) {
+                Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
+                linked => return linked.map_err(named),
+            }
+            // Only a file with a name can take the place of another.
+            name = (0..16)
+                .map(|_| spare(target))
+                .find(|spare| link(&output, spare).is_ok());
+        }
+        let name = name.as_ref().ok_or("Unknown error")?;
+        fs::rename(name, target).map_err(named)
+    });
+    if let (Err(_), Some(name)) = (&saved, name) {
+        let _ = fs::remove_file(name);
+    }
+    saved
+}
+
+fn writable(path: &Path) -> bool {
+    may(path, libc::W_OK)
 }
 
 // Replace the file in one step, with the checks, modes and messages of the
@@ -100,54 +327,30 @@ pub fn replace(file: &Path, data: &[u8]) -> Result<(), String> {
     if file.is_dir() {
         return Err("Filename refers to a directory".into());
     }
-    // A link stays in place and what it points to is replaced.
-    let mut existing = file.to_owned();
-    let mut depth = 32;
-    loop {
-        depth -= 1;
-        if depth == 0 || !existing.is_symlink() {
-            break;
-        }
-        let Ok(link) = fs::read_link(&existing) else {
-            break;
-        };
-        existing = existing.parent().unwrap_or(Path::new("")).join(link);
+    let target = target(file);
+    if fs::metadata(&target).is_ok_and(|about| !about.is_file()) {
+        return Err(format!(
+            "QSaveFile cannot open '{}' without direct write fallback enabled: target exists and is not a regular file.",
+            file.display()
+        ));
     }
-    let target = if depth > 0 { existing.as_path() } else { file };
-    let mode = fs::metadata(&existing)
-        .ok()
-        .map(|about| about.permissions().mode() & 0o777);
-    let mut last = io::Error::from_raw_os_error(libc::EEXIST);
-    for attempt in 0..16 {
-        let mut name = target.as_os_str().to_owned();
-        name.push(format!(".{}-{attempt}", process::id()));
-        // Private until it takes over the permissions of the file it replaces.
-        let mut output = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(if mode.is_some() { 0o600 } else { 0o666 })
-            .open(&name)
-        {
-            Ok(output) => output,
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-                last = error;
-                continue;
-            }
-            Err(error) => return Err(reason(&error)),
-        };
-        if let Some(mode) = mode {
-            let _ = output.set_permissions(Permissions::from_mode(mode));
-        }
-        let saved = output.write_all(data).and_then(|()| {
-            let _ = output.sync_data();
-            fs::rename(&name, target)
-        });
-        return saved.map_err(|error| {
-            let _ = fs::remove_file(&name);
-            reason(&error)
-        });
-    }
-    Err(reason(&last))
+    // The new file takes over the permissions of the one it replaces, and
+    // its owner may do with it whatever the user could with the old one.
+    let mode = fs::metadata(file).ok().map(|about| {
+        [
+            (libc::R_OK, 0o400),
+            (libc::W_OK, 0o200),
+            (libc::X_OK, 0o100),
+        ]
+        .iter()
+        .filter(|(how, _)| may(file, *how))
+        .fold(about.permissions().mode() & 0o777, |mode, (_, bit)| {
+            mode | bit
+        })
+    });
+    // A file made without a name gets one by way of /proc, so without
+    // that it has one from the start.
+    install(&target, mode, data, Path::new("/proc/version").exists())
 }
 
 pub fn save(file: &Path, name: &str, state: &Value, overwrite: bool) -> Result<(), String> {
@@ -169,7 +372,8 @@ pub fn save(file: &Path, name: &str, state: &Value, overwrite: bool) -> Result<(
     if state["face"]["cur"].int(0) == 1 {
         json::take(&mut settings, "spot");
     }
-    if fs::create_dir_all(file.parent().unwrap_or(file)).is_err() {
+    let named = file.as_os_str().as_bytes();
+    if named.is_empty() || fs::create_dir_all(OsStr::from_bytes(&folder(named))).is_err() {
         return Err(tr("Could not create the preset folder."));
     }
     let doc = json!({"version": 1, "name": name.trim(), "settings": settings});
@@ -179,6 +383,7 @@ pub fn save(file: &Path, name: &str, state: &Value, overwrite: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{os::unix::fs::symlink, process};
 
     // A folder of its own for one test, removed when the test ends.
     struct Scratch(PathBuf);
@@ -207,6 +412,43 @@ mod tests {
 
     fn sample() -> Value {
         controls::unpack(parsed(include_str!("example.json")).items())
+    }
+
+    fn mode(file: &Path) -> u32 {
+        fs::metadata(file).map_or(0, |about| about.permissions().mode() & 0o7777)
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(folder)
+            .map(|entries| {
+                entries
+                    .map_while(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn named(file: &Path) -> String {
+        read(file).unwrap_or_default()["name"].text().to_owned()
+    }
+
+    // Whether files can be made without a name here, as nearly everywhere.
+    fn nameless(scratch: &Scratch) -> bool {
+        let made = fresh(
+            &scratch.file("probe"),
+            0o600,
+            Path::new("/proc/version").exists(),
+        );
+        match made {
+            Ok((_, Some(name))) => {
+                let _ = fs::remove_file(name);
+                false
+            }
+            made => made.is_ok(),
+        }
     }
 
     const INVALID: &str = "Invalid preset file.";
@@ -482,5 +724,313 @@ mod tests {
             fs::read_to_string(scratch.file("blocked")).unwrap_or_default(),
             "not a directory"
         );
+    }
+
+    // Every result below is what Qt 6.12 gave for the same input.
+    #[test]
+    fn paths_are_tidied_as_qt_did() {
+        for (path, tidy) in [
+            ("", ""),
+            ("/", "/"),
+            ("//", "/"),
+            (".", "."),
+            ("./", "."),
+            ("..", ".."),
+            ("../", ".."),
+            ("a", "a"),
+            ("a/", "a"),
+            ("a//", "a"),
+            ("a/.", "a"),
+            ("a/..", "."),
+            ("a/../..", ".."),
+            ("a/../../a", "../a"),
+            ("/..", "/.."),
+            ("/../", "/.."),
+            ("/../..", "/../.."),
+            ("/a/..", "/"),
+            ("/a/../a", "/a"),
+            ("/a/../..", "/.."),
+            ("/a/../../a", "/../a"),
+            ("/a/./a", "/a/a"),
+            ("a//./a", "a/a"),
+            ("a/a/../.", "a"),
+            ("///a//a/", "/a/a"),
+            ("a/.../../a", "a/a"),
+            ("/.a/./a.", "/.a/a."),
+            ("..a/../a..", "a.."),
+            ("/home//u/./x/../y", "/home/u/y"),
+            ("./relative/../home/", "home"),
+            ("/b.c/x y/. /..//.a", "/b.c/x y/.a"),
+            // Its oddities: a second slash after the root or after a ".."
+            // which leads nowhere, and none where the path starts.
+            ("/a/..//a", "//a"),
+            ("a/..//a", "a"),
+            ("/.//a", "//a"),
+            (".//a", "a"),
+            ("//.//a", "//a"),
+            ("/a/a/..//a", "/a/a"),
+            ("..//a", "..//a"),
+            ("/..//a", "/..//a"),
+            ("//..//a", "/..//a"),
+            (".././/a", "../a"),
+            ("/.././/a", "/..//a"),
+            ("a/../..//a", "..//a"),
+            ("/..//", "/../"),
+            ("..//.", "../"),
+            ("..//../a./-/ ", "../a./-/ "),
+        ] {
+            assert_eq!(
+                String::from_utf8_lossy(&clean(path.as_bytes())),
+                tidy,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_folder_follows_the_environment() {
+        for (folder, home, kept) in [
+            (&b"/abs/xdg"[..], &b"/home/u"[..], "/abs/xdg/venus"),
+            (b"/abs/xdg/", b"/home/u", "/abs/xdg//venus"),
+            (
+                b"/abs//xdg/./x/../y",
+                b"/home/u",
+                "/abs//xdg/./x/../y/venus",
+            ),
+            (b"/", b"/home/u", "//venus"),
+            (b"relative/xdg", b"/home/u", "/home/u/.config/venus"),
+            (b"~/x", b"/home/u", "/home/u/.config/venus"),
+            (b"", b"/home/u", "/home/u/.config/venus"),
+            (b"", b"/home/u/", "/home/u/.config/venus"),
+            (b"", b"/home//u/./x/../y", "/home/u/y/.config/venus"),
+            (b"", b"/home/u/..", "/home/.config/venus"),
+            (b"", b"/..", "/../.config/venus"),
+            (b"", b"relative/home", "relative/home/.config/venus"),
+            (b"", b"../up", "../up/.config/venus"),
+            (b"", b".", "./.config/venus"),
+            (b"", b"", "//.config/venus"),
+            (b"", b"/", "//.config/venus"),
+            (b"", b"//", "//.config/venus"),
+            (b"", b"/home/u ", "/home/u /.config/venus"),
+            // Read as text, which loses what is not.
+            (b"\xef\xbb\xbf/home/u", b"/h", "/home/u/venus"),
+            (b"/ho\xffme/u", b"/h", "/ho\u{fffd}me/u/venus"),
+            (b"\xff", b"/h", "/h/.config/venus"),
+            (b"", b"\xef\xbb\xbf", "//.config/venus"),
+            (b"", b"/home/\xc3", "/home/\u{fffd}/.config/venus"),
+            (b"", b"/\xc0\xaf/..", "//.config/venus"),
+        ] {
+            assert_eq!(config(folder, home), kept, "{folder:?} {home:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_stays_and_what_it_names_is_replaced() {
+        let scratch = Scratch::new("links");
+        let state = sample();
+        let folder = |name: &str| {
+            let folder = scratch.file(name);
+            fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+
+        let plain = folder("plain");
+        fs::write(plain.join("real.json"), "old").unwrap();
+        fs::set_permissions(plain.join("real.json"), Permissions::from_mode(0o640)).unwrap();
+        symlink("real.json", plain.join("1.json")).unwrap();
+        assert_eq!(save(&plain.join("1.json"), "Desk", &state, true), Ok(()));
+        assert!(plain.join("1.json").is_symlink());
+        assert_eq!(named(&plain.join("real.json")), "Desk");
+        assert_eq!(mode(&plain.join("real.json")), 0o640);
+        assert_eq!(names(&plain), ["1.json", "real.json"]);
+
+        // A link to nothing is no preset yet, and saving makes its file.
+        let loose = folder("loose/in");
+        symlink(".././/new.json/", loose.join("1.json")).unwrap();
+        assert_eq!(save(&loose.join("1.json"), "Desk", &state, false), Ok(()));
+        assert!(loose.join("1.json").is_symlink());
+        assert_eq!(named(&scratch.file("loose/new.json")), "Desk");
+
+        // The names decide, not where the folders on the way really are.
+        let (near, far) = (folder("by-name/b"), folder("by-name/a/deep"));
+        symlink("../a/deep", near.join("in")).unwrap();
+        symlink("../real.json", far.join("1.json")).unwrap();
+        fs::write(scratch.file("by-name/a/real.json"), "old").unwrap();
+        assert_eq!(save(&near.join("in/1.json"), "Desk", &state, true), Ok(()));
+        assert_eq!(named(&near.join("real.json")), "Desk");
+        assert_eq!(
+            fs::read_to_string(scratch.file("by-name/a/real.json")).unwrap_or_default(),
+            "old"
+        );
+
+        // So does the text of a name, which loses what is not text.
+        let odd = folder("odd");
+        fs::write(odd.join(OsStr::from_bytes(b"re\xffal.json")), "old").unwrap();
+        symlink(OsStr::from_bytes(b"re\xffal.json"), odd.join("1.json")).unwrap();
+        assert_eq!(save(&odd.join("1.json"), "Desk", &state, true), Ok(()));
+        assert_eq!(named(&odd.join("re\u{fffd}al.json")), "Desk");
+        assert_eq!(named(&odd.join("1.json")), "");
+
+        // After 127 links Qt stops looking and replaces the first of them.
+        for (links, followed) in [(127, true), (128, false)] {
+            let chain = folder(&format!("chain-{links}"));
+            fs::write(chain.join("real.json"), "old").unwrap();
+            for link in 0..links {
+                let from = if link == 0 {
+                    "1.json".into()
+                } else {
+                    format!("l{link}")
+                };
+                let to = if link + 1 == links {
+                    "real.json".into()
+                } else {
+                    format!("l{}", link + 1)
+                };
+                symlink(to, chain.join(from)).unwrap();
+            }
+            assert_eq!(save(&chain.join("1.json"), "Desk", &state, true), Ok(()));
+            assert_eq!(chain.join("1.json").is_symlink(), followed);
+            assert_eq!(named(&chain.join("real.json")) == "Desk", followed);
+        }
+        let ring = folder("ring");
+        symlink("b.json", ring.join("1.json")).unwrap();
+        symlink("c.json", ring.join("b.json")).unwrap();
+        symlink("1.json", ring.join("c.json")).unwrap();
+        assert_eq!(save(&ring.join("1.json"), "Desk", &state, false), Ok(()));
+        assert!(!ring.join("1.json").is_symlink() && ring.join("b.json").is_symlink());
+        assert_eq!(names(&ring), ["1.json", "b.json", "c.json"]);
+    }
+
+    #[test]
+    fn only_files_are_replaced() {
+        let scratch = Scratch::new("kinds");
+        let state = sample();
+        let folder = scratch.file("1.json");
+        fs::create_dir_all(&folder).unwrap();
+        assert_eq!(
+            save(&folder, "Desk", &state, true),
+            Err("Filename refers to a directory".into())
+        );
+        // A name which ends in a slash is made a folder first.
+        let slashed = scratch.file("made/");
+        assert_eq!(
+            save(&slashed, "Desk", &state, false),
+            Err("Filename refers to a directory".into())
+        );
+        assert!(slashed.is_dir());
+
+        let device = scratch.file("null.json");
+        symlink("/dev/null", &device).unwrap();
+        assert_eq!(
+            save(&device, "Desk", &state, true),
+            Err(format!(
+                "QSaveFile cannot open '{}' without direct write fallback enabled: target exists and is not a regular file.",
+                device.display()
+            ))
+        );
+        assert!(device.is_symlink());
+
+        // The folder is made from the tidied name and the file from the
+        // name as it stands.
+        let detour = scratch.file("x/./a/../b/1.json");
+        assert_eq!(
+            save(&detour, "Desk", &state, false),
+            Err("No such file or directory".into())
+        );
+        assert_eq!(names(&scratch.file("x")), ["b"]);
+        fs::create_dir(scratch.file("x/a")).unwrap();
+        assert_eq!(save(&detour, "Desk", &state, false), Ok(()));
+        assert_eq!(named(&scratch.file("x/b/1.json")), "Desk");
+
+        assert_eq!(
+            save(Path::new(""), "Desk", &state, true),
+            Err("Could not create the preset folder.".into())
+        );
+        assert_eq!(read(Path::new("")), Err("No file name specified".into()));
+    }
+
+    #[test]
+    fn a_saved_preset_keeps_its_permissions() {
+        let scratch = Scratch::new("modes");
+        let state = sample();
+        for (before, after) in [
+            (0o644, 0o644),
+            (0o600, 0o600),
+            (0o640, 0o640),
+            (0o755, 0o755),
+            (0o666, 0o666),
+            (0o604, 0o604),
+            (0o4755, 0o755),
+            (0o2644, 0o644),
+            (0o1644, 0o644),
+        ] {
+            let file = scratch.file(&format!("{before:o}.json"));
+            fs::write(&file, "old").unwrap();
+            fs::set_permissions(&file, Permissions::from_mode(before)).unwrap();
+            assert_eq!(save(&file, "Desk", &state, true), Ok(()), "{before:o}");
+            assert_eq!(mode(&file), after, "{before:o}");
+        }
+        // A new one gets what any new file gets.
+        let (new, usual) = (scratch.file("new.json"), scratch.file("usual"));
+        File::create(&usual).unwrap();
+        assert_eq!(save(&new, "Desk", &state, false), Ok(()));
+        assert_eq!(mode(&new), mode(&usual));
+
+        let locked = scratch.file("locked.json");
+        fs::write(&locked, "old").unwrap();
+        fs::set_permissions(&locked, Permissions::from_mode(0o444)).unwrap();
+        let saved = save(&locked, "Desk", &state, true);
+        if may(&locked, libc::W_OK) {
+            // Whoever may write it all the same ends up owning a file to write.
+            assert_eq!((saved, mode(&locked)), (Ok(()), 0o644));
+        } else {
+            assert_eq!(
+                saved,
+                Err(format!(
+                    "Existing file {} is not writable",
+                    locked.display()
+                ))
+            );
+            assert_eq!(fs::read_to_string(&locked).unwrap_or_default(), "old");
+            // What the user may do goes to the owner of the new file.
+            let open = scratch.file("open.json");
+            fs::write(&open, "old").unwrap();
+            fs::set_permissions(&open, Permissions::from_mode(0o277)).unwrap();
+            assert_eq!(save(&open, "Desk", &state, true), Ok(()));
+            assert_eq!(mode(&open), 0o277);
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_behind() {
+        let scratch = Scratch::new("spare");
+        let (long, data) = (format!("{}.json", "n".repeat(250)), b"{}\n");
+        for nameless in [nameless(&scratch), false] {
+            let folder = scratch.file(if nameless { "nameless" } else { "named" });
+            fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("1.json");
+            assert_eq!(install(&file, None, data, nameless), Ok(()));
+            assert_eq!(install(&file, Some(0o640), b"[]\n", nameless), Ok(()));
+            assert_eq!(fs::read_to_string(&file).unwrap_or_default(), "[]\n");
+            assert_eq!(mode(&file), 0o640);
+            // A name of full length leaves no room for a spare one beside
+            // it, which only a file made without a name can do without.
+            let full = folder.join(&long);
+            if nameless {
+                assert_eq!(install(&full, None, data, nameless), Ok(()));
+                assert_eq!(
+                    install(&full, Some(0o600), b"[]\n", nameless),
+                    Err("Unknown error".into())
+                );
+                assert_eq!(fs::read_to_string(&full).unwrap_or_default(), "{}\n");
+                assert_eq!(names(&folder), ["1.json", long.as_str()]);
+            } else {
+                assert_eq!(
+                    install(&full, None, data, nameless),
+                    Err("File name too long".into())
+                );
+                assert_eq!(names(&folder), ["1.json"]);
+            }
+        }
     }
 }
