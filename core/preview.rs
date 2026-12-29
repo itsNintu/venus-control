@@ -1,9 +1,11 @@
 //! The camera's video as pictures no larger than the panel shows them.
 //!
 //! A frame is reduced while it is decoded, so a 4K stream costs little more
-//! than the picture on screen. The interface only ever receives a JPEG made
-//! here, never bytes from the camera, and one picture at a time: the next
-//! frame is not touched until the last one has been drawn.
+//! than the picture on screen, and what is then still much larger than it is
+//! shown is brought down to that size before it is compressed. The interface
+//! only ever receives a JPEG made here, never bytes from the camera, and one
+//! picture at a time: the next frame is not touched until the last one has
+//! been drawn.
 
 use crate::{
     device::Device,
@@ -13,7 +15,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     fs::OpenOptions,
-    io,
+    io, mem,
     os::{
         fd::{AsRawFd, RawFd},
         unix::fs::OpenOptionsExt,
@@ -78,6 +80,9 @@ struct Plane<'a> {
 // source, so the work follows the size of the picture and not of the frame.
 // A block of one sample is a copy and a block of two by two an exact average.
 fn shrink(plane: &Plane, block: (usize, usize), size: (usize, usize), out: &mut [u8]) {
+    if block == (1, 1) && plane.step != 1 {
+        return apart(plane, size, out);
+    }
     let (left, right) = (block.0 / 4 * plane.step, block.0 * 3 / 4 * plane.step);
     let (upper, lower) = (block.1 / 4, block.1 * 3 / 4);
     let step = block.0 * plane.step;
@@ -99,6 +104,59 @@ fn shrink(plane: &Plane, block: (usize, usize), size: (usize, usize), out: &mut 
     }
 }
 
+// The samples of a plane which lie among others, as they are.
+fn apart(plane: &Plane, size: (usize, usize), out: &mut [u8]) {
+    for (y, row) in out.chunks_exact_mut(size.0).take(size.1).enumerate() {
+        let samples = plane.data[y * plane.stride + plane.first..]
+            .iter()
+            .step_by(plane.step);
+        for (value, &sample) in row.iter_mut().zip(samples) {
+            *value = sample;
+        }
+    }
+}
+
+// Where an output sample falls among those it is made from: the first of
+// the two nearest, and how far it lies towards the second in 256ths.
+fn between(index: usize, from: usize, to: usize) -> (usize, u16) {
+    let place = ((2 * index as u64 + 1) * from as u64 * 128 / to as u64).saturating_sub(128);
+    let first = ((place / 256) as usize).min(from - 1);
+    let part = if first + 1 < from { place % 256 } else { 0 };
+    (first, part as u16)
+}
+
+fn mix(first: u8, second: u8, part: u16) -> u8 {
+    ((u16::from(first) * (256 - part) + u16::from(second) * part + 128) >> 8) as u8
+}
+
+// Make each output sample from the two nearest it across and down, as a
+// screen does when it draws a picture smaller. A plane of the same size is a
+// copy and one of twice the size an exact average.
+fn blend(
+    plane: &[u8],
+    stride: usize,
+    extent: (usize, usize),
+    size: (usize, usize),
+    out: &mut [u8],
+) {
+    let columns: Vec<_> = (0..size.0).map(|x| between(x, extent.0, size.0)).collect();
+    // One row of the plane at the height of each output row, and its last
+    // sample once more for the column which has no second.
+    let mut level = vec![0; extent.0 + 1];
+    for (y, row) in out.chunks_exact_mut(size.0).take(size.1).enumerate() {
+        let (first, part) = between(y, extent.1, size.1);
+        let upper = &plane[first * stride..][..extent.0];
+        let lower = &plane[(first + usize::from(part > 0)) * stride..][..extent.0];
+        for ((value, &above), &below) in level.iter_mut().zip(upper).zip(lower) {
+            *value = mix(above, below, part);
+        }
+        level[extent.0] = level[extent.0 - 1];
+        for (value, &(first, part)) in row.iter_mut().zip(&columns) {
+            *value = mix(level[first], level[first + 1], part);
+        }
+    }
+}
+
 /// Why a frame from the camera gave no picture.
 #[derive(Debug, PartialEq)]
 pub enum Skipped {
@@ -112,6 +170,7 @@ pub enum Skipped {
 pub struct Transcoder {
     encoder: Compressor,
     pixels: Vec<u8>,
+    smaller: Vec<u8>,
     picture: Vec<u8>,
 }
 
@@ -120,6 +179,7 @@ impl Transcoder {
         Some(Self {
             encoder: Compressor::new().ok()?,
             pixels: Vec::new(),
+            smaller: Vec::new(),
             picture: Vec::new(),
         })
     }
@@ -196,7 +256,8 @@ impl Transcoder {
             subsamp: header.subsamp,
         };
         decoder.decompress_to_yuv(data, planes).ok()?;
-        Some(((width, height), header.subsamp))
+        let size = self.trim((width, height), header.subsamp, need)?;
+        Some((size, header.subsamp))
     }
 
     // An uncompressed frame is reduced in the camera's own planes, which are
@@ -299,13 +360,61 @@ impl Transcoder {
                 red,
             );
         }
+        let size = self.trim(size, Subsamp::Sub2x2, need)?;
         if let Some(colours) = Colours::new(
             format.colorspace == v4l2::REC709,
             format.quantization == v4l2::FULL_RANGE,
         ) {
+            let (luma, chroma) = self.pixels.split_at_mut(size.0 * size.1);
+            let (blue, red) = chroma.split_at_mut(size.0 * size.1 / 4);
             colours.apply(luma, blue, red, size.0);
         }
         Some((size, Subsamp::Sub2x2))
+    }
+
+    // Planes with half as many samples again as the picture needs, or more,
+    // are brought down to its size before they are compressed, the way the
+    // screen would have done it after: compressing them and reading them
+    // back then costs no more than what is shown. The size they end with.
+    fn trim(
+        &mut self,
+        size: (usize, usize),
+        subsamp: Subsamp,
+        need: (usize, usize),
+    ) -> Option<(usize, usize)> {
+        // Whole chroma samples, so that no plane is padded.
+        let (across, down) = subsamp.size();
+        let small = (
+            need.0.next_multiple_of(across),
+            need.1.next_multiple_of(down),
+        );
+        if small.0 > size.0 || small.1 > size.1 || 2 * size.0 * size.1 < 3 * small.0 * small.1 {
+            return Some(size);
+        }
+        let planes = |(width, height)| YuvImage {
+            pixels: (),
+            width,
+            align: 1,
+            height,
+            subsamp,
+        };
+        let (from, to) = (planes(size), planes(small));
+        self.smaller.resize(
+            turbojpeg::yuv_pixels_len(small.0, 1, small.1, subsamp).ok()?,
+            0,
+        );
+        let (luma, chroma) = self.pixels.split_at(from.y_width() * from.y_height());
+        let (less, colour) = self.smaller.split_at_mut(small.0 * small.1);
+        blend(luma, from.y_width(), size, small, less);
+        if subsamp != Subsamp::Gray {
+            let (wide, part) = (from.uv_size(), to.uv_size());
+            let (blue, red) = chroma.split_at(wide.0 * wide.1);
+            let (bluer, redder) = colour.split_at_mut(part.0 * part.1);
+            blend(blue, wide.0, wide, part, bluer);
+            blend(red, wide.0, wide, part, redder);
+        }
+        mem::swap(&mut self.pixels, &mut self.smaller);
+        Some(small)
     }
 
     // Compress the planes in `pixels`, more coarsely if the result is too
@@ -791,6 +900,43 @@ mod tests {
         };
         turbojpeg::compress(image, 90, subsamp).unwrap().to_vec()
     }
+    // A frame in four colours, one to each quarter, so that a picture of it
+    // shows where every part of the frame went.
+    const QUARTERS: [[u8; 3]; 4] = [[200, 40, 90], [30, 160, 220], [240, 200, 20], [70, 70, 70]];
+    fn quarter(x: usize, y: usize, size: (usize, usize)) -> usize {
+        usize::from(y >= size.1 / 2) * 2 + usize::from(x >= size.0 / 2)
+    }
+    fn quartered(width: usize, height: usize, subsamp: Subsamp) -> Vec<u8> {
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|at| QUARTERS[quarter(at % width, at / width, (width, height))])
+            .collect();
+        let image = Image {
+            pixels: &pixels[..],
+            width,
+            pitch: width * 3,
+            height,
+            format: PixelFormat::RGB,
+        };
+        turbojpeg::compress(image, 90, subsamp).unwrap().to_vec()
+    }
+    // The middle of each quarter of a picture.
+    fn quarters(image: &Image<Vec<u8>>) -> [[u8; 3]; 4] {
+        [(1, 1), (3, 1), (1, 3), (3, 3)]
+            .map(|(x, y)| pixel(image, image.width * x / 4, image.height * y / 4))
+    }
+    // A colour as a JPEG stores it: full-range BT.601.
+    fn stored(colour: [u8; 3]) -> [u8; 3] {
+        let [r, g, b] = colour.map(f64::from);
+        [
+            0.299 * r + 0.587 * g + 0.114 * b,
+            128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b,
+            128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b,
+        ]
+        .map(|value| value.round() as u8)
+    }
+    fn close(seen: [u8; 3], expected: [u8; 3]) -> bool {
+        seen.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 6)
+    }
     // Memory shared the way a driver's buffer is: what is written to the
     // file shows in the mapping at once.
     fn shared(bytes: &[u8]) -> (File, Mapping) {
@@ -850,9 +996,9 @@ mod tests {
     fn frames_are_reduced_while_decoding() {
         let mut transcoder = Transcoder::new().unwrap();
         for (source, want, expected) in [
-            ((3840, 2160), (768, 432), (960, 540)),
-            ((3840, 2160), (350, 197), (480, 270)),
-            ((1920, 1080), (768, 432), (960, 540)),
+            ((3840, 2160), (919, 517), (960, 540)),
+            ((3840, 2160), (438, 246), (480, 270)),
+            ((1920, 1080), (919, 517), (960, 540)),
             ((1920, 1080), (700, 394), (720, 405)),
             ((1920, 1080), (1440, 810), (1440, 810)),
             ((1280, 720), (768, 432), (800, 450)),
@@ -1021,7 +1167,7 @@ mod tests {
         let frame = sample(640, 360, [200, 40, 90], Subsamp::Sub2x1);
         let picture = transcoder.frame(&format(640, 360, v4l2::MJPEG), &frame, (0, 0));
         let header = turbojpeg::read_header(picture.unwrap()).unwrap();
-        assert_eq!((header.width, header.height), (80, 45));
+        assert_eq!((header.width, header.height), (2, 1));
         let dot = turbojpeg::read_header(transcoder.bars((0, 0)).unwrap()).unwrap();
         assert_eq!((dot.width, dot.height), (1, 1));
         assert_eq!(fit((1920, 1080), (0, 0)), (1, 1));
@@ -1039,7 +1185,7 @@ mod tests {
         fmt.colorspace = v4l2::REC709;
         let mut nv12 = vec![y; 1920 * 1080];
         nv12.extend([u, v].repeat(960 * 540));
-        let frame = decoded(transcoder.frame(&fmt, &nv12, (768, 432)).unwrap());
+        let frame = decoded(transcoder.frame(&fmt, &nv12, (919, 517)).unwrap());
         assert_eq!((frame.width, frame.height), (960, 540));
         let colour = pixel(&frame, 480, 270);
         assert!(
@@ -1085,6 +1231,13 @@ mod tests {
         let mut out = [0u8; 16];
         shrink(&plane, (1, 1), (8, 2), &mut out);
         assert_eq!(out[..], data[..16]);
+        let odd = Plane {
+            first: 1,
+            step: 2,
+            ..plane
+        };
+        shrink(&odd, (1, 1), (4, 2), &mut out[..8]);
+        assert_eq!(out[..8], [1, 3, 5, 7, 9, 11, 13, 15]);
         shrink(&plane, (2, 2), (4, 2), &mut out[..8]);
         assert_eq!(out[..8], [5, 7, 9, 11, 21, 23, 25, 27]);
         shrink(&plane, (4, 4), (2, 2), &mut out[..4]);
@@ -1102,6 +1255,137 @@ mod tests {
             &mut out[..4],
         );
         assert_eq!(out[..4], [18, 22, 50, 54]);
+    }
+
+    #[test]
+    fn planes_are_blended_to_any_size() {
+        let data: Vec<u8> = (0..64).collect();
+        let mut out = [0u8; 64];
+        blend(&data, 8, (8, 8), (8, 8), &mut out);
+        assert_eq!(out[..], data[..]);
+        blend(&data, 8, (8, 8), (4, 4), &mut out[..16]);
+        assert_eq!(out[..8], [5, 7, 9, 11, 21, 23, 25, 27]);
+        // Only what the plane holds is read, whatever lies beside it.
+        blend(&data, 8, (6, 2), (3, 1), &mut out[..3]);
+        assert_eq!(out[..3], [5, 7, 9]);
+        // Three samples from four lie a sixth, a half and five sixths of the
+        // way along.
+        blend(&[0, 30, 60, 90], 4, (4, 1), (3, 1), &mut out[..3]);
+        assert_eq!(out[..3], [5, 45, 85]);
+        blend(&[0, 30, 60, 90], 1, (1, 4), (1, 3), &mut out[..3]);
+        assert_eq!(out[..3], [5, 45, 85]);
+        // A level plane stays level and a ramp keeps rising from one end of
+        // the plane to the other, at every size.
+        let ramp: Vec<u8> = (0..48 * 48).map(|at| (at % 48 * 5) as u8).collect();
+        for side in 1..=48 {
+            let mut out = vec![0u8; side * side];
+            blend(&[77; 48 * 48], 48, (48, 48), (side, side), &mut out);
+            assert!(out.iter().all(|&value| value == 77), "{side}");
+            blend(&ramp, 48, (48, 48), (side, side), &mut out);
+            for row in out.chunks_exact(side) {
+                assert!(row.is_sorted(), "{side}: {row:?}");
+                assert_eq!(row, &out[..side]);
+            }
+            let share = 48usize.div_ceil(side) as i32 * 5;
+            let (first, last) = (i32::from(out[0]), i32::from(out[side - 1]));
+            assert!(first <= share && last >= 235 - share, "{side}");
+        }
+    }
+
+    #[test]
+    fn a_picture_much_larger_than_shown_is_made_that_size() {
+        let mut transcoder = Transcoder::new().unwrap();
+        // However a camera samples its colours, with planes of odd sizes too:
+        // three eighths of 1080 rows is 405.
+        for (subsamp, expected) in [
+            (Subsamp::Sub2x1, (560, 315)),
+            (Subsamp::Sub2x2, (560, 316)),
+            (Subsamp::None, (560, 315)),
+            (Subsamp::Gray, (560, 315)),
+            (Subsamp::Sub1x2, (560, 316)),
+            (Subsamp::Sub4x1, (560, 315)),
+        ] {
+            let frame = quartered(1920, 1080, subsamp);
+            let fmt = format(1920, 1080, v4l2::MJPEG);
+            let picture = transcoder.frame(&fmt, &frame, (560, 315)).unwrap();
+            let header = turbojpeg::read_header(picture).unwrap();
+            assert_eq!((header.width, header.height), expected, "{subsamp:?}");
+            assert_eq!(header.subsamp, subsamp);
+            let seen = quarters(&decoded(picture));
+            for (seen, colour) in seen.into_iter().zip(QUARTERS) {
+                let grey = [stored(colour)[0]; 3];
+                let expected = if subsamp == Subsamp::Gray {
+                    grey
+                } else {
+                    colour
+                };
+                assert!(
+                    close(seen, expected),
+                    "{subsamp:?}: {seen:?} for {colour:?}"
+                );
+            }
+        }
+        // A picture with less than half as much again is sent as it is.
+        let frame = quartered(1920, 1080, Subsamp::Sub2x1);
+        let picture = transcoder.frame(&format(1920, 1080, v4l2::MJPEG), &frame, (640, 360));
+        let header = turbojpeg::read_header(picture.unwrap()).unwrap();
+        assert_eq!((header.width, header.height), (720, 405));
+
+        // Uncompressed frames, whose blocks are whole numbers of samples.
+        let [upper, lower] = [[0, 1], [2, 3]].map(|pair| pair.map(|at| stored(QUARTERS[at])));
+        for (code, source, want, expected) in [
+            (v4l2::NV12, (1920, 1080), (1176, 662), (1176, 662)),
+            (v4l2::YUYV, (1920, 1080), (1176, 662), (1176, 662)),
+            (v4l2::NV12, (1920, 1080), (1440, 810), (1440, 810)),
+            (v4l2::YUYV, (1920, 1080), (768, 432), (768, 432)),
+            (v4l2::NV12, (3840, 2160), (1440, 810), (1440, 810)),
+            (v4l2::NV12, (1920, 1080), (919, 517), (960, 540)),
+            (v4l2::YUYV, (3840, 2160), (1176, 662), (1280, 720)),
+        ] {
+            let (width, height) = source;
+            let mut fmt = format(width as u32, height as u32, code);
+            fmt.quantization = v4l2::FULL_RANGE;
+            let row = |pair: [[u8; 3]; 2], pick: fn([u8; 3], [u8; 3]) -> Vec<u8>| {
+                let half = |colour, other| pick(colour, other).repeat(width / 4);
+                [half(pair[0], pair[0]), half(pair[1], pair[1])].concat()
+            };
+            let data = if code == v4l2::NV12 {
+                fmt.bytesperline = width as u32;
+                let luma = |pair| row(pair, |colour, _| vec![colour[0], colour[0]]);
+                let chroma = |pair| row(pair, |colour, _| vec![colour[1], colour[2]]);
+                [
+                    luma(upper).repeat(height / 2),
+                    luma(lower).repeat(height / 2),
+                    chroma(upper).repeat(height / 4),
+                    chroma(lower).repeat(height / 4),
+                ]
+                .concat()
+            } else {
+                fmt.bytesperline = width as u32 * 2;
+                let both = |pair| {
+                    row(pair, |colour, _| {
+                        vec![colour[0], colour[1], colour[0], colour[2]]
+                    })
+                };
+                [
+                    both(upper).repeat(height / 2),
+                    both(lower).repeat(height / 2),
+                ]
+                .concat()
+            };
+            let picture = decoded(transcoder.frame(&fmt, &data, want).unwrap());
+            assert_eq!(
+                (picture.width, picture.height),
+                expected,
+                "{source:?} for {want:?}"
+            );
+            for (seen, colour) in quarters(&picture).into_iter().zip(QUARTERS) {
+                assert!(
+                    close(seen, colour),
+                    "{source:?} for {want:?}: {seen:?} for {colour:?}"
+                );
+            }
+        }
     }
 
     #[test]
