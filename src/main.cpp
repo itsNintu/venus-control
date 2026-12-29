@@ -1,8 +1,9 @@
-// Venus Control — native USB camera controls for the Hollyland VenusLiv Air.
+// Venus Control desktop host
 
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -10,32 +11,25 @@
 #include <QTimer>
 #include <QUrl>
 
-#include "backend.h"
-#include "bar.h"
-#include "preview.h"
-#include "cli.h"
+#include <cstdio>
+#include <filesystem>
+#include <system_error>
+#include <unistd.h>
+
+#include "helper.h"
 #include "theme.h"
 #include "translator.h"
-#include "widget.h"
 
 int main(int argc, char *argv[]) {
     const QByteArray command = argc > 1 ? QByteArray(argv[1]) : QByteArray("panel");
-    if (command == "widget") {
-        // No Wayland surface. Quickshell owns every pixel of the dropdown.
-        if (argc > 3 || (argc == 3 && QByteArray(argv[2]) != "--demo"))
-            return 2;
-        qputenv("QT_QPA_PLATFORM", "offscreen");
-        QGuiApplication app(argc, argv);
-        app.setApplicationName("venus");
-        Translator translator;
-        app.installTranslator(&translator);
-        return runWidget(argc == 3);
-    }
     if (command != "open" && command != "panel" && command != "--demo") {
-        QCoreApplication app(argc, argv);
-        app.setApplicationName("venus");
-        app.setApplicationVersion(VENUS_VERSION);
-        return runCli(app.arguments().mid(1));
+        // Every other command belongs to the camera core beside this program.
+        std::error_code missing;
+        const auto self = std::filesystem::read_symlink("/proc/self/exe", missing);
+        const std::string core = missing ? "venusctl" : (self.parent_path() / "venusctl").string();
+        execv(core.c_str(), argv);
+        std::perror(core.c_str());
+        return 127;
     }
     QGuiApplication app(argc, argv);
     app.setApplicationName("venus");
@@ -55,24 +49,26 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
-    Backend backend(app.arguments().contains("--demo"));
-    QObject::connect(&backend, &Backend::unplugged, &app, &QCoreApplication::quit);
-    Preview preview(backend);
+    // The camera is read while the window loads.
+    Helper helper(app.arguments().contains("--demo"));
+    helper.start();
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
-    engine.rootContext()->setContextProperty("backend", &backend);
-    engine.rootContext()->setContextProperty("preview", &preview);
+    engine.rootContext()->setContextProperty("helper", &helper);
     engine.setInitialProperties({{"panelMode", command != "open"}});
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
 
-    if (!backend.isDemo() && app.platformName().startsWith("wayland")
+    // A package build never writes to anyone's home. A system install adds the
+    // bar widget when each user first opens the app in Omarchy, and refreshes
+    // it after an upgrade. Nothing changes once the user has removed it.
+    if (!helper.demo() && app.platformName().startsWith("wayland")
         && qEnvironmentVariableIsEmpty("OMARCHY_LOOK_SCREENSHOT"))
-        Bar::onFirstLaunch();
+        QProcess::startDetached(app.applicationDirPath() + "/venusctl", {"bar", "setup"});
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,

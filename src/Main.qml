@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import "ui"
 
 ApplicationWindow {
     id: app
@@ -48,6 +49,27 @@ ApplicationWindow {
             const tag = language
             return qsTranslate("Venus", source)
         }
+    }
+    // The same client and picture as the bar. Only the pipe is this host's.
+    Client {
+        id: backend
+        objectName: "venusSession"
+        demoMode: helper.demo
+        running: helper.running
+        onLaunch: helper.start()
+        onWrite: line => helper.write(line)
+        onHalt: helper.stop()
+        onUnplugged: Qt.quit()
+        Component.onCompleted: begin()
+    }
+    Connections {
+        target: helper
+        function onLine(text) { backend.receive(text) }
+        function onExited() { backend.exited() }
+    }
+    Preview {
+        id: preview
+        objectName: "venusPreview"
     }
     CameraPanel {
         id: controls

@@ -1,2 +1,6 @@
+/target/
 /build/
+/.cache/
 /dist/
+/pkg/
+*.pkg.tar.*

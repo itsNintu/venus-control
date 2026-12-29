@@ -18,11 +18,11 @@ Have another Hollyland camera? [Request support for your model](https://github.c
 
 ### Arch Linux and Omarchy
 
-Download the [x86-64 package](https://github.com/itsNintu/venus-control/releases/download/v1.6.1/venus-control-1.6.1-1-x86_64.pkg.tar.zst) and [SHA256SUMS](https://github.com/itsNintu/venus-control/releases/download/v1.6.1/SHA256SUMS) from the [1.6.1 release](https://github.com/itsNintu/venus-control/releases/tag/v1.6.1). In the download directory, verify the package, then install it.
+Download the [x86-64 package](https://github.com/itsNintu/venus-control/releases/download/v2.0.0/venus-control-2.0.0-1-x86_64.pkg.tar.zst) and [SHA256SUMS](https://github.com/itsNintu/venus-control/releases/download/v2.0.0/SHA256SUMS) from the [2.0.0 release](https://github.com/itsNintu/venus-control/releases/tag/v2.0.0). In the download directory, verify the package, then install it.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./venus-control-1.6.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./venus-control-2.0.0-1-x86_64.pkg.tar.zst
 venus
 ```
 
@@ -30,15 +30,15 @@ On Omarchy, open Venus once after installing or upgrading to register the webcam
 
 ### Build from source
 
-You need a C++17 compiler, CMake 3.21 or newer, Linux userspace headers and Qt 6 with Core, GUI, Network, DBus, Concurrent, QML, Quick, Quick Controls, Multimedia, Test and SVG support. Install the Qt Wayland plugin on Wayland. The release was built and tested with Qt 6.12 on Arch Linux. Package names vary on other distributions.
+You need current stable Rust with Cargo, a C++17 compiler, CMake 3.21 or newer, pkg-config, libjpeg-turbo, libcurl and Qt 6 with Core, GUI, Network, QML, Quick, Quick Controls, Test and SVG support. Install the Qt Wayland plugin on Wayland. The release was built and tested with Qt 6.12 on Arch Linux. Package names vary on other distributions.
 
-On Arch, install the build dependencies with
+On Arch, install the build dependencies. If you already manage Rust with rustup or mise, omit `rust` from the package list.
 
 ```sh
-sudo pacman -S --needed git base-devel cmake linux-api-headers dbus qt6-base qt6-declarative qt6-multimedia-ffmpeg qt6-svg qt6-wayland
+sudo pacman -S --needed git base-devel cmake rust curl libjpeg-turbo dbus qt6-base qt6-declarative qt6-svg qt6-wayland
 ```
 
-Build and test the current source as your normal user. The test suite runs offscreen against simulated devices. To reproduce the packaged release, add `--branch v1.6.1` to the clone command.
+Build and test the current source as your normal user. The test suite runs offscreen against simulated devices. To reproduce the packaged release, add `--branch v2.0.0` to the clone command.
 
 ```sh
 git clone https://github.com/itsNintu/venus-control.git
@@ -77,11 +77,11 @@ Open **Venus Control** from the launcher or run `venus`. The floating panel foll
 
 Click the webcam icon near the speaker with either mouse button. The full panel opens in the bar, including live preview, exposure, color, focus, framing, and local presets. Choose **Device & audio** or press **D** for USB formats, microphone controls and device details. Press **R** to refresh. **Esc** goes back one level and closes the panel from the overview. Clicking outside or pressing **Q** dismisses the panel.
 
-Each opening runs one windowless helper. It reads settings, starts video only on request and exits after closing, finishing any pending change. Preview frames go through a private pipe to the dropdown. There is no idle camera service.
+Each opening runs one private `venusctl` process, the same camera core the desktop window uses. It reads settings, starts video only on request and exits after closing, finishing any pending change. Preview frames go through a private pipe to the dropdown, already scaled to the size it shows. There is no idle camera service.
 
 The standard user install above adds the native `venus.control` widget on a running Omarchy desktop. For a system package, open Venus Control once after installing or upgrading. Staged builds, demo mode and other desktops leave the bar alone. An update gives changed QML files a fresh path and asks the shell to rescan once. It preserves a widget you have moved, disabled or removed.
 
-If the bar still offers **Open Venus Control** or shows separate **Exposure**, **Color** and **Framing** buttons after upgrading, run `venus bar setup` in your desktop session. The current dropdown shows the image sliders together.
+If the bar still offers **Open Venus Control**, shows separate **Exposure**, **Color** and **Framing** buttons or reports that camera controls are unavailable after upgrading, run `venus bar setup` in your desktop session. The current dropdown shows the image sliders together.
 
 Run `venus bar remove` to remove the widget before uninstalling, or `venus bar install` to add it again. To build without the integration, configure CMake with `-DVENUS_OMARCHY_BAR=OFF`. The plugin uses Omarchy’s own bar commands and never replaces your shell layout.
 
@@ -188,7 +188,7 @@ Use `venus --help` for all commands. In JSON, `cur` is a zero-based index for co
 
 Bug reports and patches are welcome. Please include your Linux distribution, desktop, Venus Control version and steps to reproduce the problem. Review any screenshots and logs for private information before sharing them.
 
-Run `bin/test` before submitting a change. The [development guide](AGENTS.md) covers the shared panel and camera backend. An [example Arch Linux test workflow](docs/ci/test.yml) is included for maintainers. The [USB implementation notes](docs/usb.md) describe the supported fields, privacy boundaries and how the app verifies edits. For additional camera models, start with a compatibility report so support can be tested against the right hardware.
+The camera core is written in Rust and the window in Qt Quick, both built by CMake. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `bin/test` before submitting a change. The [development guide](AGENTS.md) covers the shared panel and the camera core. An [example Arch Linux test workflow](docs/ci/test.yml) is included for maintainers. The [USB implementation notes](docs/usb.md) describe the supported fields, privacy boundaries and how the app verifies edits. For additional camera models, start with a compatibility report so support can be tested against the right hardware.
 
 ## License
 

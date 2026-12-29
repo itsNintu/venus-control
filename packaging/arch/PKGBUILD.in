@@ -6,17 +6,20 @@ pkgdesc='Native USB controls for Hollyland VenusLiv Air with an optional Omarchy
 arch=('x86_64')
 license=('MIT')
 options=('!debug' '!lto')
-depends=('glibc' 'libgcc' 'libstdc++' 'libglvnd' 'hicolor-icon-theme' 'qt6-base>=6.12' 'qt6-declarative' 'qt6-multimedia' 'qt6-svg' 'qt6-wayland')
+depends=('glibc' 'libgcc' 'libstdc++' 'libglvnd' 'hicolor-icon-theme' 'curl' 'libjpeg-turbo'
+         'qt6-base>=6.12' 'qt6-declarative' 'qt6-svg' 'qt6-wayland')
 optdepends=('omarchy: native top bar controls' 'acl: USB access for the current connection' 'polkit: desktop permissions dialog')
-makedepends=('cmake' 'gcc' 'make' 'linux-api-headers')
+makedepends=('cmake' 'rust' 'gcc' 'make' 'pkgconf' 'python')
 checkdepends=('dbus' 'ttf-jetbrains-mono-nerd')
 source=("$url/releases/download/v$pkgver/venus-$pkgver-source.tar.gz")
 sha256sums=('@SHA256@')
 
 build() {
     cd "$srcdir/venus"
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build --remap-path-prefix=$HOME=/home/build"
     export CXXFLAGS="$CXXFLAGS -ffile-prefix-map=$srcdir=/build"
     bin/build
+    python packaging/arch/notices.py > build/Rust-LICENSES
 }
 
 check() {
@@ -27,6 +30,7 @@ check() {
 package() {
     cd "$srcdir/venus"
     DESTDIR="$pkgdir" cmake --install build --prefix /usr
+    install -Dm644 build/Rust-LICENSES "$pkgdir/usr/share/licenses/venus/Rust-LICENSES"
     local doc="$pkgdir/usr/share/doc/$pkgname"
     install -Dm644 -t "$doc" README.md AGENTS.md LICENSE
     cp -R .agents docs "$doc/"

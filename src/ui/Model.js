@@ -1,5 +1,6 @@
-// Only bounded numbers and verified capture mode IDs cross from the CLI
-// into the shell. Device names, error text and labels never become markup.
+// Only bounded numbers and verified capture mode IDs cross from the camera
+// core into an interface. Device names, error text and labels never become
+// markup.
 function parse(raw) {
   if (typeof raw !== "string" || !raw.length || raw.length > 131072) return null
   try {
@@ -110,7 +111,7 @@ function deviceInfo(info) {
 
 function snapshot(raw) {
   const data = parse(raw)
-  if (!data || !Number.isInteger(data.serial) || data.serial < 0 || !Number.isInteger(data.camera)) return null
+  if (!data || !Number.isInteger(data.seq) || data.seq < 0 || !Number.isInteger(data.camera)) return null
   for (const key of ["online", "busy", "cropPending", "canUndo", "canRedo", "needsAccess", "authorizing",
                      "demo", "running", "configuring"]) {
     if (typeof data[key] !== "boolean") return null
@@ -129,6 +130,11 @@ function snapshot(raw) {
   data.firmwareUpdate = firmwareUpdate(data.firmwareUpdate)
   data.readingDetails = data.readingDetails === true
   return data
+}
+
+// The core's one notice outside the state: the camera has been removed.
+function unplugged(raw) {
+  return parse(raw)?.event === "unplugged"
 }
 
 function picture(line) {

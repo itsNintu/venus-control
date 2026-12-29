@@ -1,5 +1,6 @@
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QDeadlineTimer>
 #include <QProcess>
@@ -15,19 +16,10 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QScopeGuard>
-#include <QSemaphore>
-#include <QtConcurrent/QtConcurrentRun>
 #include <QtTest>
-#include <linux/videodev2.h>
-#include <sound/asound.h>
-#include <QBuffer>
+#include <csignal>
 
-#include "backend.h"
-#include "firmware.h"
-#include "microphone.h"
-#include "protocol.h"
-#include "presets.h"
-#include "preview.h"
+#include "helper.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -175,6 +167,114 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
     return found;
 }
 
+// Every text the camera core hands to tr(). Its own tests keep each one a
+// literal that en.json lists.
+QStringList coreTranslatables(const QString &folder) {
+    static const QRegularExpression call(R"rs(\btr\(\s*"((?:[^"\\]|\\.)*)")rs");
+    QStringList found;
+    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.rs"}, QDir::Files)) {
+        QFile file(info.filePath());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        // Each file ends with its tests, which translate strings of their own.
+        const QString code = QString::fromUtf8(file.readAll()).section("#[cfg(test)]", 0, 0);
+        for (auto it = call.globalMatch(code); it.hasNext();)
+            found << it.next().captured(1).replace("\\\"", "\"").replace("\\\\", "\\");
+    }
+    return found;
+}
+
+// A JavaScript object or array held by a QML property.
+QVariant plain(const QVariant &value) {
+    return value.userType() == qMetaTypeId<QJSValue>() ? value.value<QJSValue>().toVariant() : value;
+}
+
+// Counts the states in which the core reports the camera at work.
+class Work : public QObject {
+    Q_OBJECT
+public:
+    explicit Work(QObject *client) : client(client) {
+        connect(client, SIGNAL(valuesChanged()), this, SLOT(count()));
+    }
+    int states = 0;
+public slots:
+    void count() { states += plain(client->property("values")).toMap().value("busy").toBool(); }
+private:
+    QObject *client;
+};
+
+// What the window's client says, read the way the tests always have. A
+// request on its way to the camera core counts as busy, as it did while the
+// camera was driven from inside the app.
+class Backend {
+public:
+    Backend(QObject *client, QProcess *core) : client(client), core(core), work(client) {}
+    QVariantMap values() const { return plain(client->property("values")).toMap(); }
+    bool waiting() const { return values().value("seq", -1).toInt() != client->property("sequence").toInt(); }
+    bool busy() const { return waiting() || client->property("busy").toBool(); }
+    bool online() const { return client->property("online").toBool(); }
+    bool readingDetails() const { return waiting() || client->property("readingDetails").toBool(); }
+    bool canUndo() const { return client->property("canUndo").toBool(); }
+    bool canRedo() const { return client->property("canRedo").toBool(); }
+    QString error() const { return client->property("error").toString(); }
+    QVariantMap controls() const { return plain(client->property("controls")).toMap(); }
+    QVariantMap details() const { return plain(client->property("details")).toMap(); }
+    QVariantMap firmwareUpdate() const { return plain(client->property("firmwareUpdate")).toMap(); }
+    QStringList presets() const { return plain(client->property("presets")).toStringList(); }
+    QVariantList matches() const { return plain(client->property("matches")).toList(); }
+    void undo() { QMetaObject::invokeMethod(client, "undo"); }
+    void redo() { QMetaObject::invokeMethod(client, "redo"); }
+    int worked() const { return work.states; }
+    QObject *const client;
+    QProcess *const core;
+
+private:
+    Work work;
+};
+
+class Preview {
+public:
+    explicit Preview(QObject *picture) : picture(picture) {}
+    bool running() const { return picture->property("running").toBool(); }
+    bool live() const { return picture->property("live").toBool(); }
+    QVariantMap videoModes() const { return plain(picture->property("videoModes")).toMap(); }
+    void setResolution(const QString &id) {
+        QMetaObject::invokeMethod(picture, "setResolution", Q_ARG(QVariant, id));
+    }
+    QObject *const picture;
+};
+
+// A private `venusctl demo` whose presets and language live in `home`.
+void isolate(QProcess &core, const QString &home) {
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("HOME", home);
+    env.insert("XDG_CONFIG_HOME", home + "/config");
+    core.setProcessEnvironment(env);
+}
+
+// The firmware guide the command line names, which the panel must link to as well.
+QUrl firmwareGuide() {
+    QProcess core;
+    core.start(QCoreApplication::applicationDirPath() + "/venusctl", {"firmware", "--demo", "--json"});
+    core.waitForFinished(5000);
+    return QUrl(QJsonDocument::fromJson(core.readAllStandardOutput()).object()["guide"].toString());
+}
+
+// The first state of a demo session with its camera read, as the core writes it.
+QByteArray firstState(QProcess &core) {
+    QDeadlineTimer timeout(5000);
+    while (!timeout.hasExpired()) {
+        if (!core.canReadLine() && !core.waitForReadyRead(int(timeout.remainingTime())))
+            break;
+        while (core.canReadLine()) {
+            const auto line = core.readLine().trimmed();
+            if (QJsonDocument::fromJson(line).object()["online"].toBool())
+                return line;
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 class VenusControlTests : public QObject {
@@ -183,126 +283,28 @@ class VenusControlTests : public QObject {
 private slots:
     void initTestCase() { QQuickStyle::setStyle("Material"); }
 
-    void videoModeNegotiation() {
-        // Emulate a UVC driver that resets fps on S_FMT and can silently
-        // substitute the requested frame rate. Never stream from a real device.
-        VideoMode actual{1920, 1080, V4L2_PIX_FMT_MJPEG, 1, 30};
-        QStringList writes;
-        bool busy = false, force30 = false, failInterval = false;
-        const auto ioctl = [&](unsigned long op, void *arg) -> int {
-            switch (op) {
-            case VIDIOC_ENUM_FMT: {
-                auto &fmt = *static_cast<v4l2_fmtdesc *>(arg);
-                if (fmt.index > 2) return -1;
-                fmt.pixelformat = fmt.index == 0 ? V4L2_PIX_FMT_NV12 :
-                                  fmt.index == 1 ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_MJPEG;
-                break;
-            }
-            case VIDIOC_ENUM_FRAMESIZES: {
-                auto &size = *static_cast<v4l2_frmsizeenum *>(arg);
-                if (size.index > 1 || (size.index && size.pixel_format == V4L2_PIX_FMT_YUYV)) return -1;
-                size.type = V4L2_FRMSIZE_TYPE_DISCRETE;
-                size.discrete = size.index ? v4l2_frmsize_discrete{3840, 2160} : v4l2_frmsize_discrete{1920, 1080};
-                break;
-            }
-            case VIDIOC_ENUM_FRAMEINTERVALS: {
-                auto &interval = *static_cast<v4l2_frmivalenum *>(arg);
-                if (interval.index > 1 || (interval.index &&
-                    (interval.width == 3840 || interval.pixel_format == V4L2_PIX_FMT_MJPEG))) return -1;
-                interval.type = V4L2_FRMIVAL_TYPE_DISCRETE;
-                interval.discrete = {1, interval.index ? 60u : 30u};
-                break;
-            }
-            case VIDIOC_G_FMT: {
-                auto &pix = static_cast<v4l2_format *>(arg)->fmt.pix;
-                pix.width = actual.width;
-                pix.height = actual.height;
-                pix.pixelformat = actual.format;
-                break;
-            }
-            case VIDIOC_G_PARM:
-                static_cast<v4l2_streamparm *>(arg)->parm.capture.timeperframe = {actual.numerator, actual.denominator};
-                break;
-            case VIDIOC_S_FMT: {
-                writes << "format";
-                if (busy) { errno = EBUSY; return -1; }
-                const auto &pix = static_cast<v4l2_format *>(arg)->fmt.pix;
-                actual = {pix.width, pix.height, pix.pixelformat, 1, 30};
-                break;
-            }
-            case VIDIOC_S_PARM: {
-                writes << "rate";
-                if (failInterval) { errno = EINVAL; return -1; }
-                const auto &interval = static_cast<v4l2_streamparm *>(arg)->parm.capture.timeperframe;
-                actual.numerator = interval.numerator;
-                actual.denominator = force30 ? 30 : interval.denominator;
-                break;
-            }
-            default: return -1;
-            }
-            return 0;
-        };
-        auto initial = VideoModes::negotiate(ioctl, {});
-        QCOMPARE(initial.choices.size(), 3);
-        QCOMPARE(initial.choices[0].id(), "1920x1080@30");
-        QCOMPARE(initial.choices[1].id(), "1920x1080@60");
-        QCOMPARE(initial.choices[2].id(), "3840x2160@30");
-        QCOMPARE(initial.choices[1].format, V4L2_PIX_FMT_NV12);
-        QCOMPARE(initial.choices[2].format, V4L2_PIX_FMT_MJPEG);
-        QCOMPARE(initial.variants.size(), 7);
-        QCOMPARE(initial.formats("1920x1080@30"), QStringList({"MJPG", "NV12", "YUYV"}));
-        QCOMPARE(initial.formats("1920x1080@60"), QStringList({"NV12", "YUYV"}));
-        QCOMPARE(initial.formats("3840x2160@30"), QStringList({"MJPG", "NV12"}));
-        QVERIFY(!VideoModes::negotiate(ioctl, "3840x2160@60").error.isEmpty());
-        QVERIFY(VideoModes::negotiate(ioctl, "1920x1080@30").error.isEmpty());
-        QVERIFY(writes.isEmpty());
-        auto changed = VideoModes::negotiate(ioctl, "1920x1080@60");
-        QVERIFY(changed.error.isEmpty());
-        QCOMPARE(changed.current.id(), "1920x1080@60");
-        QCOMPARE(writes, QStringList({"format", "rate"}));
-        writes.clear();
-        QVERIFY(!VideoModes::negotiate(ioctl, "MJPG").error.isEmpty());
-        QVERIFY(writes.isEmpty());
-        auto raw = VideoModes::negotiate(ioctl, "YUYV");
-        QCOMPARE(raw.current.id(), "1920x1080@60");
-        QCOMPARE(raw.current.fourcc(), "YUYV");
-        QCOMPARE(writes, QStringList({"format", "rate"}));
-        writes.clear();
-        QCOMPARE(VideoModes::negotiate(ioctl, "1920x1080@60").current.fourcc(), "YUYV");
-        QVERIFY(writes.isEmpty());
-        QCOMPARE(VideoModes::negotiate(ioctl, "3840x2160@30").current.id(), "3840x2160@30");
-        busy = true;
-        writes.clear();
-        auto rejected = VideoModes::negotiate(ioctl, "1920x1080@30");
-        QVERIFY(rejected.busy && !rejected.error.isEmpty());
-        QCOMPARE(rejected.current.id(), "3840x2160@30");
-        QCOMPARE(writes, QStringList({"format"}));
-        busy = false;
-        force30 = true;
-        auto substituted = VideoModes::negotiate(ioctl, "1920x1080@60");
-        QVERIFY(!substituted.error.isEmpty());
-        QCOMPARE(substituted.current.id(), "3840x2160@30");
-        failInterval = true;
-        auto partial = VideoModes::negotiate(ioctl, "1920x1080@60");
-        QVERIFY(!partial.error.isEmpty());
-        QCOMPARE(partial.current.id(), "3840x2160@30");
-    }
-
-    void barModelValidatesCliInput() {
-        const auto path = QFINDTESTDATA("../share/venus.control/Model.js");
+    void modelValidatesCoreOutput() {
+        const auto path = QFINDTESTDATA("../src/ui/Model.js");
         QVERIFY(!path.isEmpty());
         QFile script(path);
         QVERIFY(script.open(QIODevice::ReadOnly));
         QJSEngine js;
         const auto loaded = js.evaluate(QString::fromUtf8(script.readAll()), path);
         QVERIFY2(!loaded.isError(), qPrintable(loaded.toString()));
-        auto parse = js.globalObject().property("parse");
-        QVERIFY(parse.isCallable());
-        auto fromCli = [&](const QJsonObject &data) {
-            return parse.call({QString::fromUtf8(QJsonDocument(data).toJson())});
-        };
-        js.globalObject().setProperty("sample", fromCli(VideoModes::demo().json()));
-        js.globalObject().setProperty("controls", fromCli(Camera::demo().state));
+        QTemporaryDir home;
+        QProcess core;
+        isolate(core, home.path());
+        core.start(QCoreApplication::applicationDirPath() + "/venusctl", {"demo"});
+        const auto state = firstState(core);
+        QVERIFY(!state.isEmpty());
+        core.write("close\n");
+        QVERIFY(core.waitForFinished());
+        js.globalObject().setProperty("state", QString::fromUtf8(state));
+        QVERIFY(js.evaluate("snapshot(state) !== null && snapshot(state).seq === 0").toBool());
+        QVERIFY(js.evaluate("snapshot(state.replace('\"seq\":0', '\"seq\":-1')) === null").toBool());
+        QVERIFY(js.evaluate("snapshot(state.replace('\"seq\":0', '\"serial\":0')) === null").toBool());
+        QVERIFY(js.evaluate("unplugged('{\"event\":\"unplugged\"}') && !unplugged(state) && !unplugged('unplugged')").toBool());
+        js.evaluate("var sample = parse(state).videoModes, controls = parse(state).controls");
         QCOMPARE(js.evaluate("video(sample).choices.length").toInt(), 3);
         QCOMPARE(js.evaluate("video(sample).current.id").toString(), "1920x1080@30");
         QCOMPARE(js.evaluate("zoom(controls).value").toInt(), 1);
@@ -312,41 +314,31 @@ private slots:
         QVERIFY(js.evaluate("sample.current.id = '<b>4K</b>'; video(sample) === null").toBool());
         QVERIFY(js.evaluate("sample.current = sample.modes[0]; sample.modes[1].id += ';bad'; video(sample).choices.length === 2").toBool());
         QVERIFY(js.evaluate("sample.modes.length = 99; video(sample) === null").toBool());
-        QDir dir = QFileInfo(path).dir();
-        const auto catalog = readCatalog(dir.filePath("i18n/en.json"));
-        QVERIFY(!catalog.isEmpty());
-        for (const auto &lang : {"da", "ar"}) {
-            const auto other = readCatalog(dir.filePath(QString("i18n/%1.json").arg(lang)));
-            QCOMPARE(other.keys(), catalog.keys());
-            for (const auto &key : catalog.keys())
-                QCOMPARE(placeholders(other[key].toString()), placeholders(catalog[key].toString()));
-        }
     }
 
-    void widgetSession() {
+    void clientSession() {
         QTemporaryDir home;
         QVERIFY(home.isValid());
         QProcess process;
-        auto env = QProcessEnvironment::systemEnvironment();
-        env.insert("HOME", home.path());
-        env.insert("XDG_CONFIG_HOME", home.path());
-        process.setProcessEnvironment(env);
-        process.setProgram(QCoreApplication::applicationDirPath() + "/venus");
-        process.setArguments({"widget", "--demo"});
+        isolate(process, home.path());
+        process.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        process.setProgram(QCoreApplication::applicationDirPath() + "/venusctl");
+        process.setArguments({"demo"});
         process.start();
         QVERIFY(process.waitForStarted());
-        QFile script(QFINDTESTDATA("../share/venus.control/Model.js"));
+        QFile script(QFINDTESTDATA("../src/ui/Model.js"));
         QVERIFY(script.open(QIODevice::ReadOnly));
         QJSEngine js;
         QVERIFY(!js.evaluate(QString::fromUtf8(script.readAll())).isError());
         auto parse = js.globalObject().property("snapshot");
         auto picture = js.globalObject().property("picture");
-        int serial = 0;
+        int seq = 0;
         QImage frame;
-        auto execute = [&](QJsonArray command) -> QJsonObject {
-            if (!command.isEmpty()) {
-                command.prepend(++serial);
-                const auto line = QJsonDocument(command).toJson(QJsonDocument::Compact) + '\n';
+        auto execute = [&](const QString &op, QJsonObject request = {}) -> QJsonObject {
+            if (!op.isEmpty()) {
+                request["seq"] = ++seq;
+                request["op"] = op;
+                const auto line = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
                 if (process.write(line) != line.size()) return {};
             }
             QDeadlineTimer timeout(3000);
@@ -359,26 +351,26 @@ private slots:
                     if (!picture.call({QString::fromLatin1(line)}).toString().startsWith("data:image/jpeg;base64,"))
                         return {};
                     frame = QImage::fromData(QByteArray::fromBase64(line.mid(1)), "JPEG");
-                    process.write("[\"ready\"]\n");
+                    process.write("ready\n");
                     continue;
                 }
                 auto parsed = parse.call({QString::fromUtf8(line)});
                 if (!parsed.isObject() || parsed.isError()) return {};
                 const auto state = QJsonObject::fromVariantMap(parsed.toVariant().toMap());
-                if (state["serial"].toInt(-1) == serial && !state["busy"].toBool() && !state["readingDetails"].toBool())
+                if (state["seq"].toInt(-1) == seq && !state["busy"].toBool() && !state["readingDetails"].toBool())
                     return state;
             }
             return {};
         };
         const auto initial = execute({});
-        QVERIFY2(initial["online"].toBool(), process.readAllStandardError().constData());
+        QVERIFY(initial["online"].toBool());
         QVERIFY(initial["demo"].toBool());
         QVERIFY(!initial["running"].toBool() && frame.isNull());
         QVERIFY(initial["details"].toObject().isEmpty());
         QVERIFY(initial["firmwareUpdate"].toObject().isEmpty());
-        const auto details = execute({"details"})["details"].toObject();
+        const auto details = execute("details")["details"].toObject();
         QCOMPARE(details["microphone"].toObject()["level"].toInt(), 75);
-        const auto checked = execute({"checkFirmware"});
+        const auto checked = execute("checkFirmware");
         QCOMPARE(checked["firmwareUpdate"].toObject()["status"].toString(), "unlisted");
         QCOMPARE(checked["details"].toObject(), details);
         QVERIFY(!checked["running"].toBool() && !checked["canUndo"].toBool());
@@ -386,336 +378,59 @@ private slots:
         malicious["firmwareUpdate"] = QJsonObject{{"status", "newer"}, {"latest", "<b>4.5.6.7</b>"}};
         const auto filtered = parse.call({QString::fromUtf8(QJsonDocument(malicious).toJson())});
         QVERIFY(filtered.property("firmwareUpdate").property("latest").isUndefined());
-        const auto muted = execute({"mic", "mute", 1});
+        const auto muted = execute("mic", {{"key", "mute"}, {"value", 1}});
         QVERIFY(muted["details"].toObject()["microphone"].toObject()["mute"].toBool());
-        const auto audio = execute({"mic", "level", 34});
+        const auto audio = execute("mic", {{"key", "level"}, {"value", 34}});
         const auto mic = audio["details"].toObject()["microphone"].toObject();
         QCOMPARE(mic["level"].toInt(), 34);
         QVERIFY(mic["mute"].toBool());
         QVERIFY(!audio["canUndo"].toBool());
-        const auto uhd = execute({"resolution", "3840x2160@30"})["videoModes"].toObject();
+        const auto uhd = execute("resolution", {{"id", "3840x2160@30"}})["videoModes"].toObject();
         QCOMPARE(uhd["current"].toObject()["id"].toString(), "3840x2160@30");
-        const auto yuv = execute({"resolution", "NV12"})["videoModes"].toObject()["current"].toObject();
+        const auto yuv = execute("resolution", {{"id", "NV12"}})["videoModes"].toObject()["current"].toObject();
         QCOMPARE(yuv["id"].toString(), "3840x2160@30");
         QCOMPARE(yuv["format"].toString(), "NV12");
-        const auto zoomed = execute({"set", "zoom", 2});
+        const auto zoomed = execute("set", {{"key", "zoom"}, {"value", 2}});
         QVERIFY(zoomed["canUndo"].toBool());
-        const auto moved = execute({"place", "crop", .68, .65});
+        const auto moved = execute("place", {{"key", "crop"}, {"x", .68}, {"y", .65}});
         QCOMPARE(moved["controls"].toObject()["crop"].toObject()["cx"].toInt(), 2611);
-        QVERIFY(execute({"undo"})["canRedo"].toBool());
-        const auto saved = execute({"save", 1, "<Desk>", false});
+        QVERIFY(execute("undo")["canRedo"].toBool());
+        const auto saved = execute("save", {{"slot", 1}, {"name", "<Desk>"}, {"replace", false}});
         QCOMPARE(saved["presets"].toArray().first().toString(), "<Desk>");
-        QVERIFY(execute({"mic", "mute", 0})["matches"].toArray().first().toBool());
-        const auto recalled = execute({"recall", 1});
+        QVERIFY(execute("mic", {{"key", "mute"}, {"value", 0}})["matches"].toArray().first().toBool());
+        const auto recalled = execute("recall", {{"slot", 1}});
         QCOMPARE(recalled["details"].toObject()["microphone"].toObject()["mute"], QJsonValue(false));
-        QVERIFY(execute({"start"})["running"].toBool());
+        // A control the camera does not offer is passed over, not fatal.
+        QVERIFY(execute("set", {{"key", "gamma"}, {"value", 1}})["online"].toBool());
+        // The picture comes at the size the interface draws and no larger.
+        QVERIFY(execute("start")["running"].toBool());
         QCOMPARE(frame.size(), QSize(768, 432));
-        QCOMPARE(execute({"stop"})["running"], QJsonValue(false));
-        process.write("[\"close\"]\n");
+        QVERIFY(execute("size", {{"width", 352}, {"height", 198}})["running"].toBool());
+        QTRY_COMPARE(frame.size(), QSize(352, 198));
+        QCOMPARE(execute("stop")["running"], QJsonValue(false));
+        process.write("close\n");
         QVERIFY(process.waitForFinished());
         QCOMPARE(process.exitCode(), 0);
-        // Malformed or out-of-range writes and repeated request IDs fail
+        // Malformed or out-of-range writes and repeated request numbers fail
         // closed. A caller disappearing with an open preview exits cleanly.
-        for (const auto &line : QList<QByteArray>{"[1,\"mic\",\"mute\",2]", "[1,\"refresh\"]\n[1,\"undo\"]",
-                                                 "[1,\"raw\",17]", QByteArray(4097, 'x')}) {
+        for (const auto &line : QList<QByteArray>{
+                 R"({"seq":1,"op":"mic","key":"mute","value":2})",
+                 "{\"seq\":1,\"op\":\"refresh\"}\n{\"seq\":1,\"op\":\"undo\"}",
+                 R"({"seq":1,"op":"raw","data":17})", R"({"seq":1,"op":"refresh","also":true})",
+                 R"({"seq":1,"op":"size","width":-4,"height":9})", R"({"seq":1,"op":"recall","slot":4})",
+                 R"([1,"refresh"])", R"({"op":"refresh"})", QByteArray(4097, 'x')}) {
             process.start();
             QVERIFY(process.waitForStarted());
             process.write(line + '\n');
-            QVERIFY(process.waitForFinished(4000));
+            QVERIFY2(process.waitForFinished(4000), line.left(60).constData());
             QCOMPARE(process.exitCode(), 2);
         }
         process.start();
         QVERIFY(process.waitForStarted());
-        process.write("[1,\"start\"]\n");
+        process.write("{\"seq\":1,\"op\":\"start\"}\n");
         process.closeWriteChannel();
         QVERIFY(process.waitForFinished(4000));
         QCOMPARE(process.exitCode(), 0);
-    }
-
-    void syntheticPreviewFormats() {
-        QImage sample(128, 72, QImage::Format_RGB32);
-        sample.fill(Qt::green);
-        QBuffer jpeg;
-        QVERIFY(jpeg.open(QIODevice::WriteOnly));
-        QVERIFY(sample.save(&jpeg, "JPEG"));
-        v4l2_pix_format fmt{};
-        fmt.width = sample.width();
-        fmt.height = sample.height();
-        fmt.pixelformat = V4L2_PIX_FMT_MJPEG;
-        auto decode = [&](const QByteArray &data) {
-            return decodeFrame(fmt, reinterpret_cast<const uchar *>(data.constData()), data.size());
-        };
-        QImage frame = decode(jpeg.data());
-        QCOMPARE(frame.size(), sample.size());
-        QVERIFY(frame.pixelColor(0, 0).green() > 245);
-        for (auto code : {V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_YUYV}) {
-            fmt.pixelformat = code;
-            fmt.bytesperline = fmt.width * (code == V4L2_PIX_FMT_NV12 ? 1 : 2) + 8;
-            QByteArray rows(fmt.bytesperline * (code == V4L2_PIX_FMT_NV12 ? 108 : 72), char(128));
-            frame = decode(rows);
-            QCOMPARE(frame.size(), sample.size());
-            auto mid = frame.pixelColor(50, 50);
-            QVERIFY(mid.green() >= 120 && mid.green() <= 140);
-            QVERIFY(qAbs(mid.green() - mid.blue()) < 4);
-            QVERIFY(decode(rows.chopped(1)).isNull());
-        }
-        fmt.pixelformat = V4L2_PIX_FMT_BGR24;
-        QVERIFY(decode(jpeg.data()).isNull());
-    }
-
-    void rapidEdits() {
-        QTemporaryDir dir;
-        Backend backend(true, dir.path());
-        QTRY_VERIFY(backend.online());
-        for (int i = 1; i <= 4; ++i)
-            backend.setValue("zoom", i);
-        QTRY_VERIFY(!backend.busy());
-        QCOMPARE(backend.controls()["zoom"].toMap()["cur"].toDouble(), 4.);
-        backend.refresh();
-        QTRY_VERIFY(!backend.busy());
-        QCOMPARE(backend.controls()["zoom"].toMap()["cur"].toDouble(), 4.);
-    }
-
-    void packetRoundTrip() {
-        QJsonArray data{QJsonObject{{"cmd", 582}, {"text", QString(2050, QChar(0x1234))}}};
-        auto packets = Protocol::encode(Protocol::Reply, 7, data, 0x12345678);
-        QVERIFY(packets.size() > 2);
-        QCOMPARE(packets[0].size(), 1024);
-        QCOMPARE(packets[0].first(10).toHex(), "05785634120000000000");
-        QCOMPARE(packets[1].first(10).toHex(), "05785634120001000000");
-        QCOMPARE(packets.last()[5], char(1));
-        Protocol::Decoder good(7), stale(6), lost(7);
-        for (int i = 0; i < packets.size(); ++i) {
-            QCOMPARE(good.feed(packets[i]), i + 1 == packets.size() ? data : QJsonArray{});
-            QVERIFY(stale.feed(packets[i]).isEmpty());
-            if (i != 1)
-                QVERIFY(lost.feed(packets[i]).isEmpty());
-        }
-        auto small = Protocol::encode(Protocol::Reply, 7, {1}, 99).first();
-        QVERIFY(good.feed(small.chopped(2)).isEmpty());
-        small[0] = 4;
-        QVERIFY(good.feed(small).isEmpty());
-        QVERIFY(good.feed(Protocol::encode(Protocol::Get, 7, {1}, 99).first()).isEmpty());
-    }
-
-    void checksCameraLimits() {
-        auto state = Camera::demo().state;
-        QCOMPARE(state.size(), 15);
-        auto update = [&](const QString &key, double number, int mode = -1) {
-            return Camera::demo(state, Controls::change(state, key, number, mode));
-        };
-        QVERIFY(!update("zoom", 4.1).error.isEmpty());
-        QVERIFY(!update("iso", -1).error.isEmpty());
-        QVERIFY(!update("shutter", 2.5).error.isEmpty());
-        QVERIFY(!update("wb", 9000).error.isEmpty());
-        QVERIFY(!update("zoom", 2.0, 0).error.isEmpty());
-        QVERIFY(!update("unknown", 0).error.isEmpty());
-        QCOMPARE(update("zoom", 2).state["crop"].toObject()["cw"].toInt(), 1920);
-        QCOMPARE(update("wb", 5200, 0).state["wb"].toObject()["isAuto"].toInt(), 0);
-        auto patch = Controls::tone(state, 2, "phase", 45);
-        auto color = Camera::demo(state, patch);
-        QCOMPARE(color.state["tone"].toObject()["list"].toArray()[2].toObject()["phase"].toInt(), 45);
-        QVERIFY(!Camera::demo(state, Controls::tone(state, 2, "phase", -122)).error.isEmpty());
-        auto pos = Controls::position(state, "spot", 0.0, 0.5);
-        QVERIFY(!Camera::demo(state, pos).error.isEmpty());
-        state = update("face", 0).state;
-        QCOMPARE(Camera::demo(state, pos).state["spot"].toObject()["centerX"].toInt(), 269);
-        state = update("zoom", 2).state;
-        auto pan = Controls::position(state, "crop", 0.99, 0.0);
-        QCOMPARE(Camera::demo(state, pan).state["crop"].toObject()["cx"].toInt(), 2880);
-        QJsonObject forged{{"cmd", 1}, {"cur", 1}};
-        QVERIFY(!Camera::demo(state, {{"zoom", forged}}).error.isEmpty());
-        QVERIFY(Controls::unpack({forged}).isEmpty());
-    }
-
-    void backendEditsAndPresets() {
-        QTemporaryDir dir;
-        Backend backend(true, dir.path());
-        QTRY_VERIFY(!backend.busy());
-        QVERIFY(backend.online());
-        QCOMPARE(backend.presets().size(), 3);
-        auto current = [&] { return backend.controls()["zoom"].toMap()["cur"].toDouble(); };
-        backend.save(1, "Wide", false);
-        QCOMPARE(backend.presets().first(), "Wide");
-        QCOMPARE(backend.matches(), QVariantList({true, false, false}));
-        backend.save(1, "Never", false);
-        QVERIFY(!backend.error().isEmpty());
-        QCOMPARE(backend.presets().first(), "Wide");
-        backend.setValue("zoom", 2);
-        QTRY_VERIFY(!backend.busy());
-        QCOMPARE(current(), 2.);
-        QCOMPARE(backend.matches(), QVariantList({false, false, false}));
-        QVERIFY(backend.canUndo());
-        backend.undo();
-        QTRY_VERIFY(!backend.busy());
-        QCOMPARE(current(), 1.);
-        QCOMPARE(backend.matches().first(), true);
-        QVERIFY(backend.canRedo());
-        backend.redo();
-        QTRY_VERIFY(!backend.busy());
-        QCOMPARE(current(), 2.);
-        backend.recall(1);
-        QTRY_VERIFY(!backend.busy());
-        QCOMPARE(current(), 1.);
-        backend.setValue("zoom", 8);
-        QTRY_VERIFY(!backend.busy());
-        QVERIFY(!backend.error().isEmpty());
-        QCOMPARE(current(), 1.);
-        auto path = Presets::path("example", 1, dir.path());
-        QVERIFY(write(path, "{bad"));
-        backend.recall(1);
-        QVERIFY(!backend.error().isEmpty());
-        QCOMPARE(current(), 1.);
-    }
-
-    void deviceDiscoveryMatchesSiblings() {
-        QTemporaryDir dir;
-        const auto root = dir.path();
-        auto usb = root + "/usb/4-1";
-        auto hid = usb + "/4-1:1.4/0003:3547:0501.0001";
-        QVERIFY(QDir().mkpath(hid));
-        QVERIFY(QDir().mkpath(usb + "/4-1:1.0"));
-        QVERIFY(QDir().mkpath(root + "/video4linux/video17"));
-        QVERIFY(QDir().mkpath(root + "/hidraw/hidraw6"));
-        QVERIFY(write(usb + "/idVendor", "3547"));
-        QVERIFY(write(usb + "/idProduct", "0501"));
-        QVERIFY(write(usb + "/serial", "example"));
-        QVERIFY(write(usb + "/4-1:1.0/interface", "VenusLiv Air-CAM_example"));
-        QVERIFY(write(usb + "/4-1:1.4/bInterfaceNumber", "04"));
-        QVERIFY(write(hid + "/report_descriptor", QByteArray::fromHex("0602ff0901a1018505")));
-        QVERIFY(write(root + "/video4linux/video17/index", "0"));
-        QVERIFY(QFile::link(usb + "/4-1:1.0", root + "/video4linux/video17/device"));
-        QVERIFY(QFile::link(hid, root + "/hidraw/hidraw6/device"));
-        auto devices = Device::discover(root);
-        QCOMPARE(devices.size(), 1);
-        QCOMPARE(devices.first().hid, "/dev/hidraw6");
-        QCOMPARE(devices.first().video, "/dev/video17");
-        QVERIFY(QDir().mkpath(root + "/sound/card0"));
-        QVERIFY(QDir().mkpath(root + "/usb/4-10/4-10:1.2"));
-        QVERIFY(QFile::link(root + "/usb/4-10/4-10:1.2", root + "/sound/card0/device"));
-        QVERIFY(Microphone::node(devices.first(), root).isEmpty());
-        QVERIFY(QDir().mkpath(root + "/sound/card14"));
-        QVERIFY(QDir().mkpath(usb + "/4-1:1.2"));
-        QVERIFY(QFile::link(usb + "/4-1:1.2", root + "/sound/card14/device"));
-        QCOMPARE(Microphone::node(devices.first(), root), "/dev/snd/controlC14");
-        QVERIFY(QDir().mkpath(root + "/sound/card2"));
-        QVERIFY(QFile::link(usb + "/4-1:1.2", root + "/sound/card2/device"));
-        QVERIFY(Microphone::node(devices.first(), root).isEmpty());
-        QVERIFY(write(usb + "/4-1:1.4/bInterfaceNumber", "00"));
-        QVERIFY(Device::discover(root).first().hid.isEmpty());
-        QVERIFY(write(usb + "/idProduct", "0007"));
-        QVERIFY(Device::discover(root).isEmpty());
-    }
-
-    void firmwareListing() {
-        const QByteArray header = R"(<html><h2> VenusLiv Air Download </h2>
-             <div class="download-resource-item"><h4>HollyStudio</h4>
-             <div class="resource-app-item-version"><h5>V9.9.9.9</h5></div></div>)";
-        const QByteArray section = R"(<div class="download-resource-item"><h4>VenusLiv Air Firmware</h4>)";
-        auto card = [](const QByteArray &version) {
-            return R"(<div class="resource-firmware-item-version"><h5>)" + version + "</h5></div>";
-        };
-        const QByteArray body = section + card("V3.2.9.14") + card("VenusLiv Air V3.2.10.05")
-                                + card("3.2.8.19") + "</div>";
-        const QByteArray page = header + body + "</html>";
-        auto release = FirmwareCheck::parse(page);
-        QCOMPARE(release.state, FirmwareCheck::Listed);
-        QCOMPARE(release.latest, "3.2.10.05");
-        QCOMPARE(release.compare("3.2.9.19")["status"].toString(), "newer");
-        QCOMPARE(release.compare("3.2.10.5")["status"].toString(), "matches");
-        QCOMPARE(release.compare("3.2.10.05.0")["status"].toString(), "matches");
-        QCOMPARE(release.compare("3.2.10.11")["status"].toString(), "ahead");
-        QCOMPARE(release.compare("")["status"].toString(), "listed");
-        QCOMPARE(release.compare("3.2.10.05-beta")["status"].toString(), "listed");
-        const auto noFirmware = FirmwareCheck::parse(header + "<!--" + body + "--><script>" + body + "</script></html>");
-        QCOMPARE(noFirmware.state, FirmwareCheck::Unlisted);
-        QVERIFY(!noFirmware.compare("3.2.8.05").contains("latest"));
-        QCOMPARE(FirmwareCheck::parse(QByteArray(page).replace("Air Download", "Air 2 Download")).state, FirmwareCheck::Invalid);
-        QCOMPARE(FirmwareCheck::parse(QByteArray(page).replace("Air Firmware", "V2 Firmware")).state, FirmwareCheck::Invalid);
-        QCOMPARE(FirmwareCheck::parse(QByteArray(page).replace("V3.2.9.14", "V3.2.9.14-beta")).state, FirmwareCheck::Invalid);
-        QCOMPARE(FirmwareCheck::parse(header + section + "</div></html>").state, FirmwareCheck::Invalid);
-        QCOMPARE(FirmwareCheck::parse(header + body).state, FirmwareCheck::Invalid);
-        QCOMPARE(FirmwareCheck::parse(QByteArray(1024 * 1024, ' ') + page).state, FirmwareCheck::Invalid);
-        QCOMPARE(FirmwareCheck::parse("<html>Try later</html>").state, FirmwareCheck::Invalid);
-        FirmwareCheck check;
-        QVERIFY(check.listing().compare("3.2.8.05").isEmpty());
-        check.start(true);
-        QCOMPARE(check.listing().state, FirmwareCheck::Unlisted);
-        check.reset();
-        QCOMPARE(check.listing().state, FirmwareCheck::Idle);
-    }
-
-    void deviceInfoIsFiltered() {
-        const auto summary = Camera::describe({
-            QJsonObject{{"cmd", 17}, {"enable", 1}, {"swVer", "3.2.8.05"}, {"apPwd", "private"},
-                        {"sn", "private"}, {"apSsid", "private"}},
-            QJsonObject{{"cmd", 561}, {"cur", 2}},
-            QJsonObject{{"cmd", 568}, {"cur", 2}},
-            QJsonObject{{"cmd", 581}, {"enable", 1}},
-            QJsonObject{{"cmd", 590}, {"enable", 1}, {"templateList", QJsonArray{
-                QJsonObject{{"name", "Cool"}, {"extra", "private"}}, QJsonObject{{"name", "<img src=private>"}}}}}
-        });
-        QCOMPARE(summary["firmware"].toString(), "3.2.8.05");
-        QCOMPARE(summary["unavailable"].toArray(), QJsonArray{"Face auto exposure"});
-        QCOMPARE(summary["profiles"].toArray(), QJsonArray{"Cool"});
-        QVERIFY(!QJsonDocument(summary).toJson().contains("private"));
-        QVERIFY(!Camera::describe({QJsonObject{{"cmd", 17}, {"enable", 1}, {"swVer", "private"}}}).contains("firmware"));
-    }
-
-    void cameraMixer() {
-        long actual[] = {7200, 1};
-        QList<int> writes;
-        bool readOnly = false, wrongShape = false, ignoreWrite = false;
-        const auto mixer = [&](unsigned long op, void *arg) -> int {
-            if (op == SNDRV_CTL_IOCTL_ELEM_INFO) {
-                auto &info = *static_cast<snd_ctl_elem_info *>(arg);
-                auto name = QByteArray(reinterpret_cast<char *>(info.id.name));
-                if (info.id.iface != SNDRV_CTL_ELEM_IFACE_MIXER) return -1;
-                const int i = name == "Mic Volume control & mute Capture Switch";
-                if (!i && name != "Mic Volume control & mute Capture Volume") return -1;
-                info.id.numid = 13 + i;
-                info.count = wrongShape && i ? 2 : 1;
-                info.access = SNDRV_CTL_ELEM_ACCESS_READ | (readOnly ? 0 : SNDRV_CTL_ELEM_ACCESS_WRITE);
-                info.type = i ? SNDRV_CTL_ELEM_TYPE_BOOLEAN : SNDRV_CTL_ELEM_TYPE_INTEGER;
-                info.value.integer.max = i ? 1 : 7248;
-                return 0;
-            }
-            auto &value = *static_cast<snd_ctl_elem_value *>(arg);
-            const auto i = value.id.numid - 13;
-            if (i > 1) return -1;
-            if (op == SNDRV_CTL_IOCTL_ELEM_READ) value.value.integer.value[0] = actual[i];
-            else if (op == SNDRV_CTL_IOCTL_ELEM_WRITE) {
-                writes.append(int(i));
-                if (!ignoreWrite) actual[i] = value.value.integer.value[0];
-            } else return -1;
-            return 0;
-        };
-        const auto initial = Microphone::transact(mixer);
-        QCOMPARE(initial["level"].toInt(), 99);
-        QVERIFY(!initial["mute"].toBool());
-        QVERIFY(Microphone::transact(mixer, "level", 101).contains("error"));
-        QVERIFY(Microphone::transact(mixer, "mute", 2).contains("error"));
-        QVERIFY(Microphone::transact(mixer, "unknown", 0).contains("error"));
-        QVERIFY(!Microphone::transact(mixer, "level", 99).contains("error"));
-        wrongShape = true;
-        QVERIFY(Microphone::transact(mixer, "level", 50).contains("error"));
-        wrongShape = false;
-        readOnly = true;
-        QVERIFY(!Microphone::transact(mixer)["muteWritable"].toBool());
-        QVERIFY(Microphone::transact(mixer, "mute", 1).contains("error"));
-        readOnly = false;
-        QVERIFY(writes.isEmpty());
-        QVERIFY(Microphone::transact(mixer, "mute", 1)["mute"].toBool());
-        QCOMPARE(actual[0], 7200L);
-        QCOMPARE(actual[1], 0L);
-        auto result = Microphone::transact(mixer, "level", 50);
-        QCOMPARE(result["level"].toInt(), 50);
-        QVERIFY(result["mute"].toBool());
-        QCOMPARE(actual[0], 3624L);
-        QCOMPARE(writes, QList<int>({1, 0}));
-        ignoreWrite = true;
-        QVERIFY(Microphone::transact(mixer, "mute", 0).contains("error"));
-        QCOMPARE(actual[1], 0L);
     }
 
     void themeFallsBack() {
@@ -859,7 +574,13 @@ private slots:
         // plural forms, and nothing else is.
         const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
         QStringList problems;
-        const QMap<QString, bool> used = translatables(sources, &problems);
+        QMap<QString, bool> used = translatables(sources, &problems);
+        used.insert(translatables(sources + "/ui", &problems));
+        // The camera core's messages come translated over the pipe. None is counted.
+        const QStringList core = coreTranslatables(sources + "/../core");
+        QVERIFY(core.contains("Camera disconnected"));
+        for (const QString &text : core)
+            used.insert(text, used.value(text));
         const QJsonObject english = readCatalog(sources + "/i18n/en.json");
         for (auto it = used.begin(); it != used.end(); ++it) {
             const QJsonValue value = english.value(it.key());
@@ -943,16 +664,19 @@ private:
 
     template<class Exercise>
     void withWindow(Exercise exercise, Host host = Host::Window) {
-        // A temp language and theme, so the test never depends on the desktop's.
+        // A temp language, theme and config, so the test never depends on the
+        // desktop's. The camera is the core's simulated one.
         QTemporaryDir dir;
         if (host != Host::Window)
             QVERIFY(write(dir.filePath("shell.toml"), "[font]\nbase-size = 14\n"));
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        Backend backend(true, dir.path());
-        Preview preview(backend);
-        QTRY_VERIFY(backend.online());
+        Helper helper(true);
+        auto *core = helper.findChild<QProcess *>();
+        QVERIFY(core);
+        isolate(*core, dir.path());
+        helper.start();
 
         QStringList warnings;
         QQmlApplicationEngine engine;
@@ -962,13 +686,18 @@ private:
         });
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
-        engine.rootContext()->setContextProperty("backend", &backend);
-        engine.rootContext()->setContextProperty("preview", &preview);
+        engine.rootContext()->setContextProperty("helper", &helper);
         engine.setInitialProperties({{"panelMode", host == Host::Panel}});
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         QVERIFY(window);
+        auto *client = item(window->contentItem(), "venusSession");
+        auto *picture = item(window->contentItem(), "venusPreview");
+        QVERIFY(client && picture);
+        Backend backend(client, core);
+        Preview preview(picture);
+        QTRY_VERIFY(backend.online() && !backend.busy());
         QVERIFY(QTest::qWaitForWindowExposed(window));
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
@@ -1325,7 +1054,7 @@ private slots:
             click("firmwareCheck");
             QTRY_VERIFY(find("firmwareStatus")->isVisible() && find("firmwareSteps")->isVisible());
             QCOMPARE(backend.firmwareUpdate()["status"].toString(), "unlisted");
-            QCOMPARE(find("devicePane")->property("guide").toUrl(), QUrl(FirmwareCheck::Guide));
+            QCOMPARE(find("devicePane")->property("guide").toUrl(), firmwareGuide());
             QVERIFY(find("firmwareGuide")->isEnabled() && !preview.running());
             QCOMPARE(mic()["level"].toInt(), 75);
             click("muteToggle");
@@ -1369,7 +1098,7 @@ private slots:
             QTest::keyClick(window, Qt::Key_Down);
             QTest::keyClick(window, Qt::Key_Return);
             QTRY_VERIFY(!picker->property("visible").toBool());
-            QCOMPARE(mode(), "1920x1080@60");
+            QTRY_COMPARE(mode(), "1920x1080@60");
             QVERIFY(!preview.running());
             QTest::keyClick(window, Qt::Key_Space);
             QTRY_VERIFY(preview.live());
@@ -1378,7 +1107,7 @@ private slots:
             QTest::keyClick(window, Qt::Key_Down);
             QTest::keyClick(window, Qt::Key_Return);
             QTRY_VERIFY(!picker->property("visible").toBool());
-            QCOMPARE(mode(), "3840x2160@30");
+            QTRY_COMPARE(mode(), "3840x2160@30");
             QVERIFY(preview.running() && preview.live());
             QTest::keyClick(window, Qt::Key_Space);
             QTRY_VERIFY(!preview.live());
@@ -1401,22 +1130,11 @@ private slots:
             auto center = [&] { return box->mapToItem(map, box->boundingRect().center()); };
             auto start = center();
 
-            // Hold the demo camera's worker until after both drops. Qt keeps
-            // delivering pointer events and rendering while the reply is late.
-            auto *pool = QThreadPool::globalInstance();
-            const int limit = pool->maxThreadCount();
-            pool->setMaxThreadCount(1);
-            QSemaphore started, gate;
-            auto worker = QtConcurrent::run([&] {
-                started.release();
-                gate.acquire();
-            });
-            const auto resume = qScopeGuard([&] {
-                gate.release();
-                worker.waitForFinished();
-                pool->setMaxThreadCount(limit);
-            });
-            QVERIFY(started.tryAcquire(1, 2000));
+            // Hold the camera core until after both drops. Qt keeps delivering
+            // pointer events and rendering while the reply is late.
+            const auto core = pid_t(backend.core->processId());
+            QVERIFY(core > 0 && kill(core, SIGSTOP) == 0);
+            const auto resume = qScopeGuard([&] { kill(core, SIGCONT); });
 
             QList<QPointF> positions;
             QObject observer;
@@ -1448,7 +1166,7 @@ private slots:
             QTest::keyClick(window, Qt::Key_Down);
             const auto target = secondDrop + QPointF(map->width() * .05, map->height() * .025);
             QVERIFY(QLineF(center(), target).length() < .2);
-            gate.release();
+            QVERIFY(kill(core, SIGCONT) == 0);
             QTRY_VERIFY(!backend.busy());
             QVERIFY(backend.error().isEmpty());
             QVERIFY(QLineF(center(), target).length() < .2);
@@ -1510,8 +1228,12 @@ private slots:
             QTRY_VERIFY(!backend.busy());
             QCOMPARE(region->position(), QPointF());
             QCOMPARE(x(), 960);
+            // A nudge against the edge asks nothing of the camera.
+            const int worked = backend.worked();
             QTest::keyClick(window, Qt::Key_Left);
-            QVERIFY(!backend.busy());
+            QTRY_VERIFY(!backend.busy());
+            QCOMPARE(backend.worked(), worked);
+            QCOMPARE(x(), 960);
             QTest::keyClick(window, Qt::Key_Home);
             QTRY_VERIFY(!backend.busy());
             QCOMPARE(x(), 1920);
@@ -1529,7 +1251,7 @@ private slots:
             QTRY_VERIFY(dialog->property("opened").toBool());
             QTest::keyClick(window, Qt::Key_Return);
             QTRY_VERIFY(!dialog->property("visible").toBool());
-            QCOMPARE(backend.matches().first(), true);
+            QTRY_VERIFY(backend.matches().first().toBool());
             click("zoomMinus");
             QCOMPARE(backend.matches().first(), false);
             click("preset0");

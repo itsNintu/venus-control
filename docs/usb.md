@@ -40,7 +40,7 @@ Venus verifies the model heading and reads version titles from the Air firmware 
 
 ## Bar session
 
-The Omarchy widget reuses the desktop QML in a native keyboard panel. While open it runs `venus widget` over anonymous pipes. The helper accepts typed edits with increasing request numbers. The panel ignores superseded responses while a drag is in flight. Preview is opt-in and limited to one in-flight JPEG. Closing the panel stops capture, completes pending changes and exits. No preview files, network endpoints or persistent background service are created.
+The Omarchy widget reuses the desktop QML in a native keyboard panel. While open it runs `venusctl watch` over anonymous pipes, as the desktop window does. The core accepts typed edits with increasing request numbers. The panel ignores superseded responses while a drag is in flight. Preview is opt-in and limited to one in-flight JPEG, scaled to the size the panel shows. Closing the panel stops capture, completes pending changes and exits. No preview files, network endpoints or persistent background service are created.
 
 ## Ordinary settings messages
 

@@ -7,22 +7,23 @@ description: Change or debug the shared Venus Control desktop UI and Omarchy dro
 
 ## Trace a panel change
 
-Edit `src/CameraPanel.qml` and its shared controls. `src/Main.qml` hosts the floating and resizable app. `share/venus.control/Panel.qml` supplies shell sizing, focus, colors and translations. Keep the complete controls inline in the dropdown. Check narrow layouts for clipped edges, balanced divider padding and keyboard focus scrolling into view.
+Edit `src/ui/CameraPanel.qml` and its shared controls. `src/Main.qml` hosts the floating and resizable app. `share/venus.control/Panel.qml` supplies shell sizing, focus, colors and translations. Both declare the same `Client` and `Preview` from `src/ui/` and differ only in how they start `venusctl`. Keep the complete controls inline in the dropdown. Check narrow layouts for clipped edges, balanced divider padding and keyboard focus scrolling into view.
 
-For new shared components, include them in `src/resources.qrc` and check CMake’s shared UI file selection. Use `src/Glyph.qml` and `src/Pixelarticons.js` for icons. Add strings in `src/i18n/{en,da,ar}.json`. Bar-only error strings live under `share/venus.control/i18n/`. Exercise right-to-left layout when alignment changes.
+New shared components go in `src/ui/`, which CMake compiles into the app and `bin/stage-panel` copies into the widget. Use `src/ui/Glyph.qml` and `src/ui/Pixelarticons.js` for icons. Add strings in `src/i18n/{en,da,ar}.json`, including the messages the core translates with `tr()`. Exercise right-to-left layout when alignment changes.
 
 ## Prevent stale state
 
-- `share/venus.control/UsbPresence.qml` watches udev seat entries for USB character devices and checks sysfs for the Air’s product ID. Keep the shell idle between events. The short settle timer absorbs model rebuilds on unrelated USB changes. Preserve the preview exception and close the session on removal. `Backend::unplugged` closes the desktop host only after it has seen the camera.
-- `src/CropPad.qml` follows the pointer locally and commits on release. A second drag can start during pending crop readback. Keep the newest position visible, clamp to the crop bounds and let `src/backend.cpp` coalesce same-control edits. Test quick re-grabs and a return to 1× zoom.
-- The bar opens a private `venus widget` process for each session. Match typed operations in `src/widget.cpp` and `share/venus.control/Session.qml`. Keep `Model.js` validation in sync. Older sequence numbers must never override newer input. Preserve preview frame acknowledgements and release resources on close.
-- CMake hashes the shared tree into the widget URL. If an old dropdown reappears, check the `barWidget` entry in the staged and installed manifests, which `venus` the shell resolves, and the plugin link. Rebuild from source before deploying. `venus bar setup` refreshes the installed integration when that change is intended.
+- `share/venus.control/UsbPresence.qml` watches udev seat entries for USB character devices and checks sysfs for the Air’s product ID. Keep the shell idle between events. The short settle timer absorbs model rebuilds on unrelated USB changes. Preserve the preview exception and close the session on removal. The core's `unplugged` notice closes the desktop host only after it has seen the camera.
+- `src/ui/CropPad.qml` follows the pointer locally and commits on release. A second drag can start during pending crop readback. Keep the newest position visible, clamp to the crop bounds and let `core/session.rs` coalesce same-control edits. Test quick re-grabs and a return to 1× zoom.
+- Each host opens a private `venusctl watch` process for a session. Match typed operations in `core/session.rs` and `src/ui/Client.qml`. Keep `src/ui/Model.js` validation in sync. Older sequence numbers must never override newer input. Preserve preview frame acknowledgements and release resources on close. `src/ui/Preview.qml` reports the size it draws so the core sends no more pixels than that.
+- `bin/stage-panel` hashes the shared tree into the widget URL. If an old dropdown reappears, check the `barWidget` entry in the staged and installed manifests, which `venusctl` the shell resolves, and the plugin link. Rebuild from source before deploying. `venus bar setup` refreshes the installed integration when that change is intended.
 
 ## Verify
 
 ```sh
 bin/build
-QT_QPA_PLATFORM=offscreen build/venus_tests rapidEdits framingWhileCameraIsBusy dropdownAdjustsInPlace dropdownButtonEdges dividerSpacing widgetSession
+QT_QPA_PLATFORM=offscreen build/venus_tests framingWhileCameraIsBusy dropdownAdjustsInPlace dropdownButtonEdges dividerSpacing clientSession
+cargo test session
 ctest --test-dir build -R 'bar_install|widget_revision|usb_presence' --output-on-failure
 ```
 

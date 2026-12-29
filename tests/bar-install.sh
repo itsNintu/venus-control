@@ -13,7 +13,9 @@ mkdir -p "$scratch/stub" "$HOME/.local/bin" "$XDG_RUNTIME_DIR"
 prefix="$HOME/.local"
 link="$HOME/.config/omarchy/plugins/venus.control"
 installed="$prefix/share/venus/venus.control"
-venus="$prefix/bin/venus"
+# A build is driven through the core, which owns the bar commands. An
+# installed tree is driven through the launcher, as a user types them.
+venus="$prefix/bin/venusctl"
 mkdir -p "$HOME/.config/omarchy/plugins"
 echo '{"bar":{"layout":{"right":[{"id":"unrelated"}]}}}' >"$HOME/.config/omarchy/shell.json"
 cp "$HOME/.config/omarchy/shell.json" "$scratch/original"
@@ -36,8 +38,9 @@ case "$1 $2" in
     entry=$(sed -nE 's|.*"barWidget" *: *"(widget-[a-f0-9]{16}/Panel.qml)".*|\1|p' "$3/manifest.json")
     [[ -n "$entry" && -f "$3/$entry" ]]
     dir="$3/${entry%/*}"
-    [[ -f "$dir/Model.js" && -f "$dir/Session.qml" && -f "$dir/UsbPresence.qml" && -f "$dir/i18n/en.json" ]]
-    [[ -f "$dir/ui/CameraPanel.qml" && -f "$dir/ui/i18n/en.json" && ! -e "$dir/ui/Main.qml" ]] ;;
+    [[ -f "$dir/Session.qml" && -f "$dir/UsbPresence.qml" && -f "$dir/i18n/en.json" ]]
+    [[ -f "$dir/ui/CameraPanel.qml" && -f "$dir/ui/Client.qml" && -f "$dir/ui/Preview.qml" && -f "$dir/ui/Model.js" ]]
+    [[ ! -e "$dir/Main.qml" && ! -e "$dir/ui/Main.qml" ]] ;;
   'bar put')
     [[ "$*" == 'bar put venus.control --section right --before omarchy.audio' ]]
     [[ -L "$link" && -f "$link/manifest.json" ]]
@@ -59,6 +62,7 @@ if [[ "${3:-}" == --cmake ]]; then
   cmake --install "$1" --prefix "$scratch/system" >/dev/null
   [[ -e "$scratch/system/share/venus/venus.control/manifest.json" && ! -e "$link" && ! -e "$HOME/log" ]]
   cmake --install "$1" --prefix "$prefix" >/dev/null
+  venus="$prefix/bin/venus"
 else
   cp "$1" "$venus"
   mkdir -p "$prefix/share/venus"

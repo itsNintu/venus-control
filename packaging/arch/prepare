@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 dest=${1:-dist}
 mkdir -p "$dest"
-version=$(git show HEAD:CMakeLists.txt | sed -n 's/^project(venus VERSION \([0-9.]*\) LANGUAGES CXX)$/\1/p')
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected a release version in CMakeLists.txt' >&2; exit 1; }
+version=$(git show HEAD:Cargo.toml | sed -n 's/^version = "\([^"]*\)"/\1/p' | head -n1)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected a release version in Cargo.toml' >&2; exit 1; }
 archive="$dest/venus-$version-source.tar.gz"
 git archive --format=tar --prefix=venus/ HEAD | gzip -n > "$archive"
 digest=$(sha256sum "$archive" | cut -c1-64)

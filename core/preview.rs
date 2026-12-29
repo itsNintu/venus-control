@@ -1,0 +1,1005 @@
+//! The camera's video as pictures no larger than the panel shows them.
+//!
+//! A frame is reduced while it is decoded, so a 4K stream costs little more
+//! than the picture on screen. The interface only ever receives a JPEG made
+//! here, never bytes from the camera, and one picture at a time: the next
+//! frame is not touched until the last one has been drawn.
+
+use crate::{
+    device::Device,
+    i18n::tr,
+    v4l2::{self, PixFormat},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{
+    fs::OpenOptions,
+    io,
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::fs::OpenOptionsExt,
+    },
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use turbojpeg::{
+    Colorspace, Compressor, Decompressor, Image, PixelFormat, ScalingFactor, Subsamp, YuvImage,
+};
+
+/// The largest picture the interface accepts.
+pub const LIMIT: usize = 512 * 1024;
+/// The picture size until the interface says how large it draws it.
+pub const SIZE: (u32, u32) = (768, 432);
+
+const EDGE: usize = 4096;
+const QUALITIES: [i32; 2] = [80, 60];
+// The sizes a frame can be decoded at. Seven eighths is left out: the
+// decoder has no fast path for it, so the whole frame is ready sooner.
+const EIGHTHS: [usize; 7] = [1, 2, 3, 4, 5, 6, 8];
+
+/// Keep a requested picture size within what a preview needs.
+pub fn bounded(width: u32, height: u32) -> (u32, u32) {
+    (width.clamp(160, 1440), height.clamp(90, 1080))
+}
+
+// The size at which a picture fills the wanted box without being cropped,
+// and never more than its own.
+fn fit(source: (usize, usize), want: (u32, u32)) -> (usize, usize) {
+    let (width, height) = source;
+    let (wide, tall) = (want.0 as usize, want.1 as usize);
+    if width * tall >= wide * height {
+        (
+            wide.min(width),
+            (wide * height).div_ceil(width).clamp(1, height),
+        )
+    } else {
+        (
+            (tall * width).div_ceil(height).clamp(1, width),
+            tall.min(height),
+        )
+    }
+}
+
+struct Plane<'a> {
+    data: &'a [u8],
+    stride: usize,
+    first: usize,
+    step: usize,
+}
+
+// Make each output sample the average of four spread over its block of the
+// source, so the work follows the size of the picture and not of the frame.
+// A block of one sample is a copy and a block of two by two an exact average.
+fn shrink(plane: &Plane, block: (usize, usize), size: (usize, usize), out: &mut [u8]) {
+    let (left, right) = (block.0 / 4 * plane.step, block.0 * 3 / 4 * plane.step);
+    let (upper, lower) = (block.1 / 4, block.1 * 3 / 4);
+    let step = block.0 * plane.step;
+    for (y, row) in out.chunks_exact_mut(size.0).take(size.1).enumerate() {
+        let top = &plane.data[(y * block.1 + upper) * plane.stride + plane.first..];
+        let bottom = &plane.data[(y * block.1 + lower) * plane.stride + plane.first..];
+        if block == (1, 1) && plane.step == 1 {
+            row.copy_from_slice(&top[..size.0]);
+            continue;
+        }
+        for (x, value) in row.iter_mut().enumerate() {
+            let (near, far) = (x * step + left, x * step + right);
+            let sum = u16::from(top[near])
+                + u16::from(top[far])
+                + u16::from(bottom[near])
+                + u16::from(bottom[far]);
+            *value = ((sum + 2) / 4) as u8;
+        }
+    }
+}
+
+/// Turns camera frames into pictures for the interface.
+pub struct Transcoder {
+    encoder: Compressor,
+    pixels: Vec<u8>,
+    picture: Vec<u8>,
+}
+
+impl Transcoder {
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            encoder: Compressor::new().ok()?,
+            pixels: Vec::new(),
+            picture: Vec::new(),
+        })
+    }
+
+    /// One frame in the stream's format as a JPEG which fills `want`.
+    /// Nothing for a frame which cannot be shown.
+    pub fn frame(&mut self, format: &PixFormat, data: &[u8], want: (u32, u32)) -> Option<&[u8]> {
+        let (width, height) = (format.width as usize, format.height as usize);
+        if data.is_empty() || data.len() > 64 * 1024 * 1024 || width > EDGE || height > EDGE {
+            return None;
+        }
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return None;
+        }
+        let length = match format.pixelformat {
+            v4l2::MJPEG => self.compressed(data, want)?,
+            v4l2::NV12 | v4l2::YUYV => self.raw(format, data, want)?,
+            _ => return None,
+        };
+        Some(&self.picture[..length])
+    }
+
+    // The decoder itself produces the smaller picture, in the camera's own
+    // colour planes, which are compressed again without a colour conversion.
+    fn compressed(&mut self, data: &[u8], want: (u32, u32)) -> Option<usize> {
+        // Cameras pad and truncate frames: show what arrived, as before. A
+        // decoder which has read one frame cannot tell a later frame without
+        // a header from a damaged one, so each frame gets its own.
+        let mut decoder = Decompressor::new().ok()?;
+        decoder.set_accept_warnings(true);
+        decoder.set_scan_limit(8).ok()?;
+        let header = decoder.read_header(data).ok()?;
+        let (width, height) = (header.width, header.height);
+        if width == 0 || height == 0 || width > EDGE || height > EDGE || header.is_lossless {
+            return None;
+        }
+        if !matches!(header.colorspace, Colorspace::YCbCr | Colorspace::Gray) {
+            return None;
+        }
+        let need = fit((width, height), want);
+        let factor = EIGHTHS
+            .iter()
+            .map(|&eighths| ScalingFactor::new(eighths, 8))
+            .find(|factor| factor.scale(width) >= need.0 && factor.scale(height) >= need.1)
+            .unwrap_or(ScalingFactor::ONE);
+        decoder.set_scaling_factor(factor).ok()?;
+        let (width, height) = (factor.scale(width), factor.scale(height));
+        self.pixels.resize(
+            turbojpeg::yuv_pixels_len(width, 1, height, header.subsamp).ok()?,
+            0,
+        );
+        let planes = YuvImage {
+            pixels: &mut self.pixels[..],
+            width,
+            align: 1,
+            height,
+            subsamp: header.subsamp,
+        };
+        decoder.decompress_to_yuv(data, planes).ok()?;
+        self.encode((width, height), header.subsamp)
+    }
+
+    // An uncompressed frame is reduced in the camera's own planes, which are
+    // then adjusted to the range and colour matrix a JPEG is defined in.
+    fn raw(&mut self, format: &PixFormat, data: &[u8], want: (u32, u32)) -> Option<usize> {
+        let nv12 = format.pixelformat == v4l2::NV12;
+        let (width, height, stride) = (
+            format.width as usize,
+            format.height as usize,
+            format.bytesperline as usize,
+        );
+        if stride < if nv12 { width } else { width * 2 }
+            || data.len() < stride * if nv12 { height * 3 / 2 } else { height }
+        {
+            return None;
+        }
+        let need = fit((width, height), want);
+        let block = (width / need.0)
+            .min(height / need.1)
+            .min(width / 2)
+            .min(height / 2)
+            .max(1);
+        let size = ((width / block) & !1, (height / block) & !1);
+        let half = (size.0 / 2, size.1 / 2);
+        self.pixels.resize(size.0 * size.1 + 2 * half.0 * half.1, 0);
+        let (luma, chroma) = self.pixels.split_at_mut(size.0 * size.1);
+        let (blue, red) = chroma.split_at_mut(half.0 * half.1);
+        if nv12 {
+            let pairs = &data[stride * height..];
+            shrink(
+                &Plane {
+                    data,
+                    stride,
+                    first: 0,
+                    step: 1,
+                },
+                (block, block),
+                size,
+                luma,
+            );
+            shrink(
+                &Plane {
+                    data: pairs,
+                    stride,
+                    first: 0,
+                    step: 2,
+                },
+                (block, block),
+                half,
+                blue,
+            );
+            shrink(
+                &Plane {
+                    data: pairs,
+                    stride,
+                    first: 1,
+                    step: 2,
+                },
+                (block, block),
+                half,
+                red,
+            );
+        } else {
+            shrink(
+                &Plane {
+                    data,
+                    stride,
+                    first: 0,
+                    step: 2,
+                },
+                (block, block),
+                size,
+                luma,
+            );
+            shrink(
+                &Plane {
+                    data,
+                    stride,
+                    first: 1,
+                    step: 4,
+                },
+                (block, block * 2),
+                half,
+                blue,
+            );
+            shrink(
+                &Plane {
+                    data,
+                    stride,
+                    first: 3,
+                    step: 4,
+                },
+                (block, block * 2),
+                half,
+                red,
+            );
+        }
+        if let Some(colours) = Colours::new(
+            format.colorspace == v4l2::REC709,
+            format.quantization == v4l2::FULL_RANGE,
+        ) {
+            colours.apply(luma, blue, red, size.0);
+        }
+        self.encode(size, Subsamp::Sub2x2)
+    }
+
+    // Compress the planes in `pixels`, more coarsely if the result is too large.
+    fn encode(&mut self, size: (usize, usize), subsamp: Subsamp) -> Option<usize> {
+        let (width, height) = size;
+        self.encoder.set_subsamp(subsamp).ok()?;
+        self.picture
+            .resize(self.encoder.buf_len(width, height).ok()?, 0);
+        QUALITIES.into_iter().find_map(|quality| {
+            self.encoder.set_quality(quality).ok()?;
+            let planes = YuvImage {
+                pixels: &self.pixels[..],
+                width,
+                align: 1,
+                height,
+                subsamp,
+            };
+            let length = self
+                .encoder
+                .compress_yuv_to_slice(planes, &mut self.picture)
+                .ok()?;
+            (length <= LIMIT).then_some(length)
+        })
+    }
+
+    /// The colour bars shown instead of video in demo mode.
+    pub fn bars(&mut self, want: (u32, u32)) -> Option<&[u8]> {
+        const BARS: [[u8; 3]; 8] = [
+            [0xdb, 0xdb, 0xdb],
+            [0xd0, 0xcf, 0x4f],
+            [0x48, 0xc6, 0xd0],
+            [0x46, 0xbf, 0x69],
+            [0xc5, 0x57, 0xbf],
+            [0xde, 0x35, 0x48],
+            [0x45, 0x45, 0xba],
+            [0x27, 0x27, 0x2a],
+        ];
+        let (width, height) = fit((1280, 720), want);
+        self.pixels.clear();
+        for y in 0..height {
+            for x in 0..width {
+                let bar = x * 8 / width;
+                let grey = (bar * 34) as u8;
+                self.pixels.extend(if y * 720 < 570 * height {
+                    BARS[bar]
+                } else {
+                    [grey; 3]
+                });
+            }
+        }
+        self.encoder.set_subsamp(Subsamp::Sub2x2).ok()?;
+        self.encoder.set_quality(QUALITIES[0]).ok()?;
+        self.picture
+            .resize(self.encoder.buf_len(width, height).ok()?, 0);
+        let image = Image {
+            pixels: &self.pixels[..],
+            width,
+            pitch: width * 3,
+            height,
+            format: PixelFormat::RGB,
+        };
+        let length = self
+            .encoder
+            .compress_to_slice(image, &mut self.picture)
+            .ok()?;
+        Some(&self.picture[..length])
+    }
+}
+
+// A JPEG stores full-range BT.601 luma and chroma. Cameras deliver studio
+// range, and HD ones may use BT.709. Factors are 16-bit fixed point.
+struct Colours {
+    black: i32,
+    luma: i32,
+    lift: (i32, i32),
+    blue: (i32, i32),
+    red: (i32, i32),
+}
+
+impl Colours {
+    // Nothing when the planes are already as a JPEG stores them.
+    fn new(rec709: bool, full: bool) -> Option<Self> {
+        if full && !rec709 {
+            return None;
+        }
+        let (kr, kb) = if rec709 {
+            (0.2126, 0.0722)
+        } else {
+            (0.299, 0.114)
+        };
+        let kg = 1.0 - kr - kb;
+        let (to_red, to_blue) = (2.0 * (1.0 - kr), 2.0 * (1.0 - kb));
+        let (green_u, green_v) = (-to_blue * kb / kg, -to_red * kr / kg);
+        let lift = (
+            0.587 * green_u + 0.114 * to_blue,
+            0.299 * to_red + 0.587 * green_v,
+        );
+        let (luma, chroma) = if full {
+            (1.0, 1.0)
+        } else {
+            (255.0 / 219.0, 255.0 / 224.0)
+        };
+        let fixed = |value: f64| (value * 65536.0).round() as i32;
+        Some(Self {
+            black: if full { 0 } else { 16 },
+            luma: fixed(luma),
+            lift: (fixed(lift.0 * chroma), fixed(lift.1 * chroma)),
+            blue: (
+                fixed((to_blue - lift.0) / 1.772 * chroma),
+                fixed(-lift.1 / 1.772 * chroma),
+            ),
+            red: (
+                fixed(-lift.0 / 1.402 * chroma),
+                fixed((to_red - lift.1) / 1.402 * chroma),
+            ),
+        })
+    }
+
+    // Planes with one chroma sample for each two by two luma samples.
+    fn apply(&self, luma: &mut [u8], blue: &mut [u8], red: &mut [u8], width: usize) {
+        let byte = |value: i32| (value >> 16).clamp(0, 255) as u8;
+        let pairs = blue
+            .chunks_exact_mut(width / 2)
+            .zip(red.chunks_exact_mut(width / 2));
+        for (rows, (blue, red)) in luma.chunks_exact_mut(width * 2).zip(pairs) {
+            let (upper, lower) = rows.split_at_mut(width);
+            let quads = upper
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(lower.as_chunks_mut::<2>().0);
+            for ((top, bottom), (u, v)) in quads.zip(blue.iter_mut().zip(red.iter_mut())) {
+                let (cb, cr) = (i32::from(*u) - 128, i32::from(*v) - 128);
+                let lift = self.lift.0 * cb + self.lift.1 * cr + 32768;
+                for y in top.iter_mut().chain(bottom) {
+                    *y = byte((i32::from(*y) - self.black) * self.luma + lift);
+                }
+                *u = byte(self.blue.0 * cb + self.blue.1 * cr + (128 << 16) + 32768);
+                *v = byte(self.red.0 * cb + self.red.1 * cr + (128 << 16) + 32768);
+            }
+        }
+    }
+}
+
+/// A picture as one line for the interface.
+pub fn line(picture: &[u8]) -> String {
+    let mut line = String::with_capacity(picture.len().div_ceil(3) * 4 + 1);
+    line.push('@');
+    STANDARD.encode_string(picture, &mut line);
+    line
+}
+
+fn pack(size: (u32, u32)) -> u64 {
+    u64::from(size.0) << 32 | u64::from(size.1)
+}
+
+struct Link {
+    stop: AtomicBool,
+    drawn: AtomicBool,
+    size: AtomicU64,
+}
+
+/// A running video stream. Dropping it does not stop it: `interrupt`, then `join`.
+pub struct Capture {
+    link: Arc<Link>,
+    thread: JoinHandle<()>,
+}
+
+impl Capture {
+    /// Stream from the camera on a thread of its own. `picture` receives
+    /// each line to send and `ended` the reason the stream stopped by
+    /// itself, or nothing after an `interrupt`.
+    pub fn start(
+        device: Device,
+        size: (u32, u32),
+        picture: impl Fn(String) + Send + 'static,
+        ended: impl FnOnce(String) + Send + 'static,
+    ) -> Self {
+        let link = Arc::new(Link {
+            stop: AtomicBool::new(false),
+            drawn: AtomicBool::new(true),
+            size: AtomicU64::new(pack(size)),
+        });
+        let shared = link.clone();
+        let thread = thread::spawn(move || {
+            let present = || Device::discover(Path::new("/sys/class")).contains(&device);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stream(Path::new(&device.video), &present, &shared, &picture)
+            }));
+            let error = match outcome {
+                Ok(result) => result.err().unwrap_or_default(),
+                Err(_) => tr("Preview unavailable (%1)").replace("%1", "internal error"),
+            };
+            ended(if shared.stop.load(Ordering::Relaxed) {
+                String::new()
+            } else {
+                error
+            });
+        });
+        Self { link, thread }
+    }
+    pub fn interrupt(&self) {
+        self.link.stop.store(true, Ordering::Relaxed);
+    }
+    pub fn interrupted(&self) -> bool {
+        self.link.stop.load(Ordering::Relaxed)
+    }
+    /// The interface has drawn the last picture and can take another.
+    pub fn drawn(&self) {
+        self.link.drawn.store(true, Ordering::Relaxed);
+    }
+    pub fn resize(&self, size: (u32, u32)) {
+        self.link.size.store(pack(size), Ordering::Relaxed);
+    }
+    pub fn join(self) {
+        let _ = self.thread.join();
+    }
+}
+
+fn failure(error: &io::Error) -> String {
+    if error.raw_os_error() == Some(libc::EBUSY) {
+        return tr("Camera in use. Close the other preview or adjust controls without video.");
+    }
+    // SAFETY: strerror returns a valid string for any error number.
+    let text =
+        unsafe { std::ffi::CStr::from_ptr(libc::strerror(error.raw_os_error().unwrap_or(0))) };
+    tr("Preview unavailable (%1)").replace("%1", &text.to_string_lossy())
+}
+fn failed() -> String {
+    failure(&io::Error::last_os_error())
+}
+
+struct Mapping {
+    start: *mut libc::c_void,
+    length: usize,
+}
+
+impl Mapping {
+    fn new(fd: RawFd, length: usize, offset: u64) -> Option<Self> {
+        // SAFETY: a new shared mapping of a buffer the driver just described.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                offset as libc::off_t,
+            )
+        };
+        (start != libc::MAP_FAILED).then_some(Self { start, length })
+    }
+    fn bytes(&self, used: usize) -> &[u8] {
+        // SAFETY: the mapping is `length` bytes and stays mapped while borrowed.
+        unsafe { std::slice::from_raw_parts(self.start.cast(), used.min(self.length)) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly what `new` mapped.
+        unsafe { libc::munmap(self.start, self.length) };
+    }
+}
+
+struct Streaming(RawFd);
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        let mut kind = v4l2::CAPTURE as libc::c_int;
+        v4l2::ioctl(self.0, v4l2::STREAMOFF, &mut kind);
+    }
+}
+
+// Preview reads the selected stream format and never touches audio.
+fn stream(
+    video: &Path,
+    present: &dyn Fn() -> bool,
+    link: &Link,
+    picture: &dyn Fn(String),
+) -> Result<(), String> {
+    let flags = libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(flags)
+        .open(video)
+        .map_err(|error| failure(&error))?;
+    let fd = file.as_raw_fd();
+    if !present() {
+        return Err(tr("Camera disconnected"));
+    }
+    let mut format = v4l2::Format {
+        kind: v4l2::CAPTURE,
+        ..Default::default()
+    };
+    if v4l2::ioctl(fd, v4l2::G_FMT, &mut format) < 0 {
+        return Err(failed());
+    }
+    let mut request = v4l2::RequestBuffers {
+        count: 4,
+        kind: v4l2::CAPTURE,
+        memory: v4l2::MMAP,
+        ..Default::default()
+    };
+    if v4l2::ioctl(fd, v4l2::REQBUFS, &mut request) < 0 {
+        return Err(failed());
+    }
+    let mut buffers = Vec::new();
+    let mut buffer = v4l2::Buffer {
+        kind: v4l2::CAPTURE,
+        memory: v4l2::MMAP,
+        ..Default::default()
+    };
+    for index in 0..request.count {
+        buffer.index = index;
+        if v4l2::ioctl(fd, v4l2::QUERYBUF, &mut buffer) < 0 {
+            return Err(failed());
+        }
+        buffers.push(
+            Mapping::new(fd, buffer.length as usize, buffer.offset & 0xffff_ffff)
+                .ok_or_else(failed)?,
+        );
+        if v4l2::ioctl(fd, v4l2::QBUF, &mut buffer) < 0 {
+            return Err(failed());
+        }
+    }
+    let mut kind = v4l2::CAPTURE as libc::c_int;
+    if v4l2::ioctl(fd, v4l2::STREAMON, &mut kind) < 0 {
+        return Err(failed());
+    }
+    let _streaming = Streaming(fd);
+    let mut transcoder =
+        Transcoder::new().ok_or_else(|| tr("Preview unavailable (%1)").replace("%1", "JPEG"))?;
+    let mut last_frame = Instant::now();
+    let mut throttle: Option<Instant> = None;
+    while !link.stop.load(Ordering::Relaxed) {
+        if last_frame.elapsed() > Duration::from_millis(4500) {
+            return Err(tr("No video received. Check the USB connection."));
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for an open descriptor.
+        let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+        let interrupted = || io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+        if ready == 0 || (ready < 0 && interrupted()) {
+            continue;
+        }
+        // The driver's ioctl is not restarted here: an interrupted wait is retried by the loop.
+        // SAFETY: DQBUF fills the buffer description it is given.
+        if ready < 0 || unsafe { libc::ioctl(fd, v4l2::DQBUF, std::ptr::from_mut(&mut buffer)) } < 0
+        {
+            let error = io::Error::last_os_error().raw_os_error();
+            if error == Some(libc::EAGAIN) || error == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(failed());
+        }
+        let filled = buffers.get(buffer.index as usize).filter(|mapping| {
+            buffer.bytesused as usize <= mapping.length && buffer.flags & v4l2::BUFFER_ERROR == 0
+        });
+        if let Some(mapping) = filled {
+            if !link.drawn.load(Ordering::Relaxed) {
+                // The interface is still drawing. The stream itself is healthy.
+                last_frame = Instant::now();
+            } else if throttle.is_none_or(|last| last.elapsed() >= Duration::from_millis(29)) {
+                throttle = Some(Instant::now());
+                let size = link.size.load(Ordering::Relaxed);
+                let want = ((size >> 32) as u32, size as u32);
+                if let Some(jpeg) =
+                    transcoder.frame(&format.pix, mapping.bytes(buffer.bytesused as usize), want)
+                {
+                    last_frame = Instant::now();
+                    link.drawn.store(false, Ordering::Relaxed);
+                    picture(line(jpeg));
+                }
+            }
+        }
+        if v4l2::ioctl(fd, v4l2::QBUF, &mut buffer) < 0 {
+            return Err(failed());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoded(picture: &[u8]) -> Image<Vec<u8>> {
+        turbojpeg::decompress(picture, PixelFormat::RGB).unwrap()
+    }
+    fn pixel(image: &Image<Vec<u8>>, x: usize, y: usize) -> [u8; 3] {
+        let at = y * image.pitch + x * 3;
+        [image.pixels[at], image.pixels[at + 1], image.pixels[at + 2]]
+    }
+    fn sample(width: usize, height: usize, colour: [u8; 3], subsamp: Subsamp) -> Vec<u8> {
+        let pixels = colour.repeat(width * height);
+        let image = Image {
+            pixels: &pixels[..],
+            width,
+            pitch: width * 3,
+            height,
+            format: PixelFormat::RGB,
+        };
+        turbojpeg::compress(image, 90, subsamp).unwrap().to_vec()
+    }
+    fn format(width: u32, height: u32, pixelformat: u32) -> PixFormat {
+        PixFormat {
+            width,
+            height,
+            pixelformat,
+            field: 0,
+            bytesperline: 0,
+            sizeimage: 0,
+            colorspace: 0,
+            private: 0,
+            flags: 0,
+            encoding: 0,
+            quantization: 0,
+            transfer: 0,
+        }
+    }
+
+    #[test]
+    fn synthetic_preview_formats() {
+        let mut transcoder = Transcoder::new().unwrap();
+        let green = sample(128, 72, [0, 255, 0], Subsamp::Sub2x1);
+        let mut fmt = format(128, 72, v4l2::MJPEG);
+        let frame = decoded(transcoder.frame(&fmt, &green, (1440, 1080)).unwrap());
+        assert_eq!((frame.width, frame.height), (128, 72));
+        assert!(pixel(&frame, 0, 0)[1] > 245);
+        for code in [v4l2::NV12, v4l2::YUYV] {
+            fmt.pixelformat = code;
+            fmt.bytesperline = fmt.width * if code == v4l2::NV12 { 1 } else { 2 } + 8;
+            let rows =
+                vec![128u8; fmt.bytesperline as usize * if code == v4l2::NV12 { 108 } else { 72 }];
+            let frame = decoded(transcoder.frame(&fmt, &rows, (1440, 1080)).unwrap());
+            assert_eq!((frame.width, frame.height), (128, 72));
+            let mid = pixel(&frame, 50, 50);
+            assert!((120..=140).contains(&mid[1]), "{mid:?}");
+            assert!(mid[1].abs_diff(mid[2]) < 4);
+            assert!(
+                transcoder
+                    .frame(&fmt, &rows[..rows.len() - 1], (1440, 1080))
+                    .is_none()
+            );
+        }
+        fmt.pixelformat = v4l2::fourcc(b"BGR3");
+        assert!(transcoder.frame(&fmt, &green, (1440, 1080)).is_none());
+    }
+
+    #[test]
+    fn frames_are_reduced_while_decoding() {
+        let mut transcoder = Transcoder::new().unwrap();
+        for (source, want, expected) in [
+            ((3840, 2160), (768, 432), (960, 540)),
+            ((3840, 2160), (350, 197), (480, 270)),
+            ((1920, 1080), (768, 432), (960, 540)),
+            ((1920, 1080), (700, 394), (720, 405)),
+            ((1920, 1080), (1440, 810), (1440, 810)),
+            ((1280, 720), (768, 432), (800, 450)),
+            ((1280, 720), (1052, 592), (1280, 720)),
+            ((1280, 720), (1440, 1080), (1280, 720)),
+            ((640, 480), (768, 432), (640, 480)),
+        ] {
+            let frame = sample(source.0, source.1, [200, 40, 90], Subsamp::Sub2x1);
+            let fmt = format(source.0 as u32, source.1 as u32, v4l2::MJPEG);
+            let picture = transcoder.frame(&fmt, &frame, want).unwrap();
+            let header = turbojpeg::read_header(picture).unwrap();
+            assert_eq!(
+                (header.width, header.height),
+                expected,
+                "{source:?} for {want:?}"
+            );
+            assert_eq!(header.subsamp, Subsamp::Sub2x1);
+            let colour = pixel(&decoded(picture), expected.0 / 2, expected.1 / 2);
+            assert!(
+                colour[0].abs_diff(200) < 6
+                    && colour[1].abs_diff(40) < 6
+                    && colour[2].abs_diff(90) < 6,
+                "{colour:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_frames_are_shown_or_skipped() {
+        let mut transcoder = Transcoder::new().unwrap();
+        let frame = sample(640, 360, [10, 120, 230], Subsamp::Sub2x2);
+        let fmt = format(640, 360, v4l2::MJPEG);
+        // A frame cut short still shows its top, as it always has.
+        assert!(
+            transcoder
+                .frame(&fmt, &frame[..frame.len() * 2 / 3], SIZE)
+                .is_some()
+        );
+        assert!(transcoder.frame(&fmt, &frame[..40], SIZE).is_none());
+        assert!(transcoder.frame(&fmt, b"not a picture", SIZE).is_none());
+        assert!(transcoder.frame(&fmt, &[], SIZE).is_none());
+        assert!(
+            transcoder
+                .frame(&format(0, 360, v4l2::MJPEG), &frame, SIZE)
+                .is_none()
+        );
+        assert!(
+            transcoder
+                .frame(&format(641, 360, v4l2::MJPEG), &frame, SIZE)
+                .is_none()
+        );
+        assert!(
+            transcoder
+                .frame(&format(8192, 360, v4l2::MJPEG), &frame, SIZE)
+                .is_none()
+        );
+        // The transcoder keeps working after a bad frame.
+        assert!(transcoder.frame(&fmt, &frame, SIZE).is_some());
+    }
+
+    #[test]
+    fn uncompressed_frames_keep_their_colours() {
+        let mut transcoder = Transcoder::new().unwrap();
+        // Studio-range red in BT.709, the usual HD camera output.
+        let (y, u, v) = (63u8, 102u8, 240u8);
+        let mut fmt = format(1920, 1080, v4l2::NV12);
+        fmt.bytesperline = 1920;
+        fmt.colorspace = v4l2::REC709;
+        let mut nv12 = vec![y; 1920 * 1080];
+        nv12.extend([u, v].repeat(960 * 540));
+        let frame = decoded(transcoder.frame(&fmt, &nv12, (768, 432)).unwrap());
+        assert_eq!((frame.width, frame.height), (960, 540));
+        let colour = pixel(&frame, 480, 270);
+        assert!(
+            colour[0] > 245 && colour[1] < 12 && colour[2] < 12,
+            "{colour:?}"
+        );
+
+        fmt.pixelformat = v4l2::YUYV;
+        fmt.bytesperline = 3840;
+        let yuyv = [y, u, y, v].repeat(960 * 1080);
+        let frame = decoded(transcoder.frame(&fmt, &yuyv, (640, 360)).unwrap());
+        assert_eq!((frame.width, frame.height), (640, 360));
+        let colour = pixel(&frame, 320, 180);
+        assert!(
+            colour[0] > 245 && colour[1] < 12 && colour[2] < 12,
+            "{colour:?}"
+        );
+
+        // Full-range BT.601 grey stays grey at the same level.
+        fmt.colorspace = 0;
+        fmt.quantization = v4l2::FULL_RANGE;
+        let grey = decoded(
+            transcoder
+                .frame(&fmt, &[200u8, 128, 200, 128].repeat(960 * 1080), (640, 360))
+                .unwrap(),
+        );
+        let colour = pixel(&grey, 100, 100);
+        assert!(
+            colour.iter().all(|channel| channel.abs_diff(200) < 3),
+            "{colour:?}"
+        );
+    }
+
+    #[test]
+    fn planes_shrink_by_whole_blocks() {
+        let data: Vec<u8> = (0..64).collect();
+        let plane = Plane {
+            data: &data,
+            stride: 8,
+            first: 0,
+            step: 1,
+        };
+        let mut out = [0u8; 16];
+        shrink(&plane, (1, 1), (8, 2), &mut out);
+        assert_eq!(out[..], data[..16]);
+        shrink(&plane, (2, 2), (4, 2), &mut out[..8]);
+        assert_eq!(out[..8], [5, 7, 9, 11, 21, 23, 25, 27]);
+        shrink(&plane, (4, 4), (2, 2), &mut out[..4]);
+        assert_eq!(out[..4], [18, 22, 50, 54]);
+        // Interleaved samples, as chroma is stored.
+        shrink(
+            &Plane {
+                data: &data,
+                stride: 8,
+                first: 1,
+                step: 2,
+            },
+            (2, 4),
+            (2, 2),
+            &mut out[..4],
+        );
+        assert_eq!(out[..4], [18, 22, 50, 54]);
+    }
+
+    #[test]
+    fn camera_colours_become_jpeg_colours() {
+        assert!(Colours::new(false, true).is_none());
+        let convert = |rec709, full, sample: [u8; 3]| {
+            let (mut y, mut u, mut v) = ([sample[0]; 4], [sample[1]], [sample[2]]);
+            Colours::new(rec709, full)
+                .unwrap()
+                .apply(&mut y, &mut u, &mut v, 2);
+            [y[0], u[0], v[0]]
+        };
+        let near = |sample: [u8; 3], expected: [u8; 3]| {
+            sample.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1)
+        };
+        // Studio black, white and grey reach the full range.
+        assert_eq!(convert(false, false, [16, 128, 128]), [0, 128, 128]);
+        assert_eq!(convert(false, false, [235, 128, 128]), [255, 128, 128]);
+        assert_eq!(convert(false, false, [126, 128, 128]), [128, 128, 128]);
+        // Red, as each kind of camera sends it, is the red a JPEG stores.
+        assert!(near(convert(false, false, [81, 90, 240]), [76, 85, 255]));
+        assert!(near(convert(true, false, [63, 102, 240]), [76, 85, 255]));
+        assert!(near(convert(true, true, [54, 99, 255]), [76, 85, 255]));
+        // Blue exercises the other chroma plane.
+        assert!(near(convert(true, false, [32, 240, 118]), [29, 255, 107]));
+    }
+
+    #[test]
+    fn demo_bars_fill_the_wanted_box() {
+        let mut transcoder = Transcoder::new().unwrap();
+        let bars = decoded(transcoder.bars(SIZE).unwrap());
+        assert_eq!((bars.width, bars.height), (768, 432));
+        let close = |colour: [u8; 3], expected: [u8; 3]| {
+            colour.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 12)
+        };
+        assert!(close(pixel(&bars, 48, 100), [0xdb, 0xdb, 0xdb]));
+        assert!(close(pixel(&bars, 528, 100), [0xde, 0x35, 0x48]));
+        assert!(close(pixel(&bars, 720, 100), [0x27, 0x27, 0x2a]));
+        assert!(close(pixel(&bars, 48, 400), [0, 0, 0]));
+        assert!(close(pixel(&bars, 720, 400), [238, 238, 238]));
+        let tall = turbojpeg::read_header(transcoder.bars((400, 1000)).unwrap()).unwrap();
+        assert_eq!((tall.width, tall.height), (400, 225));
+        let line = line(transcoder.bars((160, 90)).unwrap());
+        assert!(line.starts_with("@/9j/") && line.len() < 16384 && !line.contains('\n'));
+    }
+
+    #[test]
+    fn sizes_stay_within_bounds() {
+        assert_eq!(bounded(0, 0), (160, 90));
+        assert_eq!(bounded(700, 394), (700, 394));
+        assert_eq!(bounded(5000, 5000), (1440, 1080));
+        assert_eq!(fit((1920, 1080), (768, 432)), (768, 432));
+        assert_eq!(fit((1920, 1080), (4000, 4000)), (1920, 1080));
+        assert_eq!(fit((640, 480), (768, 432)), (576, 432));
+        assert_eq!(fit((4096, 2), (160, 90)), (160, 1));
+    }
+
+    // Times the frame path on recorded frames, named like 3840x2160-1.jpg,
+    // 1920x1080.nv12 or 1920x1080.yuyv:
+    // VENUS_TEST_FRAMES=/some/dir cargo test --release -- --ignored --nocapture times
+    #[test]
+    #[ignore = "needs recorded frames"]
+    fn times_the_frame_path() {
+        let Ok(dir) = std::env::var("VENUS_TEST_FRAMES") else {
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        let mut transcoder = Transcoder::new().unwrap();
+        for file in files {
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            let code = match file.extension().and_then(|extension| extension.to_str()) {
+                Some("jpg") => v4l2::MJPEG,
+                Some("nv12") => v4l2::NV12,
+                Some("yuyv") => v4l2::YUYV,
+                _ => continue,
+            };
+            let (width, height) = name
+                .split(['-', '.'])
+                .next()
+                .unwrap()
+                .split_once('x')
+                .unwrap();
+            let mut fmt = format(width.parse().unwrap(), height.parse().unwrap(), code);
+            fmt.bytesperline = fmt.width * if code == v4l2::YUYV { 2 } else { 1 };
+            fmt.colorspace = v4l2::REC709;
+            let data = std::fs::read(&file).unwrap();
+            for want in [(350, 197), (700, 394), SIZE, (1440, 810)] {
+                let mut bytes = 0;
+                let mut best = Duration::MAX;
+                for _ in 0..5 {
+                    let started = Instant::now();
+                    for _ in 0..20 {
+                        bytes = line(transcoder.frame(&fmt, &data, want).unwrap()).len();
+                    }
+                    best = best.min(started.elapsed() / 20);
+                }
+                let size =
+                    turbojpeg::read_header(transcoder.frame(&fmt, &data, want).unwrap()).unwrap();
+                println!(
+                    "{name} for {want:?}: {best:?} per frame, {}x{}, {bytes} bytes",
+                    size.width, size.height
+                );
+            }
+        }
+    }
+
+    // Measures the stream path on a real or virtual camera:
+    // VENUS_TEST_VIDEO=/dev/video0 cargo test --release -- --ignored streams
+    #[test]
+    #[ignore = "needs a V4L2 capture device"]
+    fn streams_from_a_capture_device() {
+        let Ok(video) = std::env::var("VENUS_TEST_VIDEO") else {
+            return;
+        };
+        let link = Link {
+            stop: AtomicBool::new(false),
+            drawn: AtomicBool::new(true),
+            size: AtomicU64::new(pack(SIZE)),
+        };
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let started = Instant::now();
+        let result = stream(Path::new(&video), &|| true, &link, &|line| {
+            assert!(line.starts_with("@/9j/"));
+            link.drawn.store(true, Ordering::Relaxed);
+            if count.fetch_add(1, Ordering::Relaxed) == 89 {
+                link.stop.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(result, Ok(()));
+        println!("90 pictures in {:?}", started.elapsed());
+    }
+}

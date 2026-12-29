@@ -1,0 +1,28 @@
+[package]
+name = "venusctl"
+version = "2.0.0"
+edition = "2024"
+description = "USB camera control and live preview for the Hollyland VenusLiv Air on Linux"
+repository = "https://github.com/itsNintu/venus-control"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "venusctl"
+path = "core/main.rs"
+
+[dependencies]
+base64 = "0.22"
+crossbeam-channel = "0.5"
+curl = { version = "0.4", default-features = false }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+signal-hook = "0.3"
+turbojpeg = { version = "1", default-features = false, features = ["pkg-config"] }
+
+[profile.release]
+lto = "thin"
+strip = true

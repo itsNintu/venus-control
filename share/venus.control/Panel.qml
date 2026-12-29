@@ -88,46 +88,17 @@ Panel {
             }
             Commons.Translations {
                 id: strings
-                directory: Qt.resolvedUrl("ui/i18n")
+                directory: Qt.resolvedUrl("i18n")
                 readonly property string formatLocale: Commons.I18n.formatLocale
             }
-            Commons.Translations { id: errors; directory: Qt.resolvedUrl("i18n") }
             Session {
                 id: backend
                 objectName: "venusSession"
                 demoMode: root.moduleName === "preview"
-                failureText: errors.t("failed")
-                onFrame: url => {
-                    if (url && url === preview.source.toString()) ready()
-                    else preview.source = url
-                }
             }
-            // Monitor reparents this image exactly as it does the desktop
-            // app's painted preview. Only in-memory JPEG frames are accepted.
-            Image {
+            Venus.Preview {
                 id: preview
                 objectName: "venusPreview"
-                readonly property bool running: !!backend.values.running && backend.requested && !backend.closing
-                // Loading the next JPEG must not hide the monitor or resize
-                // the card between frames.
-                property bool presented: false
-                readonly property bool live: running && presented
-                readonly property bool configuring: !!backend.values.configuring
-                readonly property string error: backend.values.previewError ?? ""
-                readonly property var videoModes: backend.values.videoModes ?? {current: {}, modes: [], error: ""}
-                function start() { backend.send("start") }
-                function stop() { backend.send("stop") }
-                function setResolution(id) { backend.send("resolution", id) }
-                function refreshModes() { backend.send("modes") }
-                onRunningChanged: if (!running) { presented = false; source = "" }
-                onStatusChanged: {
-                    if (status === Image.Ready) presented = true
-                    if (status === Image.Ready || status === Image.Error) backend.ready()
-                }
-                fillMode: Image.PreserveAspectFit
-                cache: false
-                asynchronous: true
-                retainWhileLoading: true
             }
             Venus.CameraPanel {
                 id: controls
