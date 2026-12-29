@@ -36,6 +36,8 @@ pub const LIMIT: usize = 512 * 1024;
 pub const SIZE: (u32, u32) = (768, 432);
 
 const EDGE: usize = 4096;
+// No frame of more bytes than this is looked at.
+const MOST: usize = 64 * 1024 * 1024;
 const QUALITIES: [i32; 2] = [80, 60];
 // The sizes a frame can be decoded at. Seven eighths is left out: the
 // decoder has no fast path for it, so the whole frame is ready sooner.
@@ -47,10 +49,11 @@ pub fn bounded(width: u32, height: u32) -> (u32, u32) {
 }
 
 // The size at which a picture fills the wanted box without being cropped,
-// and never more than its own.
+// and never more than its own. A box of no width or height is taken for the
+// smallest there is, so that no side of the answer is ever nothing.
 fn fit(source: (usize, usize), want: (u32, u32)) -> (usize, usize) {
     let (width, height) = source;
-    let (wide, tall) = (want.0 as usize, want.1 as usize);
+    let (wide, tall) = ((want.0 as usize).max(1), (want.1 as usize).max(1));
     if width * tall >= wide * height {
         (
             wide.min(width),
@@ -143,7 +146,7 @@ impl Transcoder {
         want: (u32, u32),
     ) -> Option<((usize, usize), Subsamp)> {
         let (width, height) = (format.width as usize, format.height as usize);
-        if data.is_empty() || data.len() > 64 * 1024 * 1024 || width > EDGE || height > EDGE {
+        if data.is_empty() || data.len() > MOST || width > EDGE || height > EDGE {
             return None;
         }
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
@@ -542,7 +545,10 @@ struct Mapping {
 }
 
 impl Mapping {
-    fn new(fd: RawFd, length: usize, offset: u64) -> Option<Self> {
+    // The reason is read before anything else can replace it, and nothing is
+    // made of a mapping which failed: dropping that would unmap what was
+    // never mapped and leave its own error behind.
+    fn new(fd: RawFd, length: usize, offset: u64) -> io::Result<Self> {
         // SAFETY: a new shared mapping of a buffer the driver just described.
         let start = unsafe {
             libc::mmap(
@@ -554,11 +560,35 @@ impl Mapping {
                 offset as libc::off_t,
             )
         };
-        (start != libc::MAP_FAILED).then_some(Self { start, length })
+        if start == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { start, length })
     }
     fn bytes(&self, used: usize) -> &[u8] {
         // SAFETY: the mapping is `length` bytes and stays mapped while borrowed.
         unsafe { std::slice::from_raw_parts(self.start.cast(), used.min(self.length)) }
+    }
+    // The first `used` bytes, copied to where only this program can change
+    // them. Nothing borrows the driver's memory for it. The room is made
+    // once, for the largest frame the buffer can hold, and then used again.
+    // It never exceeds what a frame may be, whatever the driver says of its
+    // buffers: more bytes than that are no frame, and none of them is taken.
+    fn copy(&self, used: usize, own: &mut Vec<u8>) {
+        let used = used.min(self.length);
+        own.clear();
+        if used > MOST {
+            return;
+        }
+        own.reserve(self.length.min(MOST));
+        // SAFETY: the mapping holds at least `used` bytes and `own` has room
+        // for as many. One is the driver's memory and the other this
+        // program's, so they cannot overlap. Nothing is expected of the
+        // bytes themselves, so they may even change while they are copied.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.start.cast::<u8>(), own.as_mut_ptr(), used);
+            own.set_len(used);
+        }
     }
 }
 
@@ -625,7 +655,7 @@ fn stream(
         }
         buffers.push(
             Mapping::new(fd, buffer.length as usize, buffer.offset & 0xffff_ffff)
-                .ok_or_else(failed)?,
+                .map_err(|error| failure(&error))?,
         );
         if v4l2::ioctl(fd, v4l2::QBUF, &mut buffer) < 0 {
             return Err(failed());
@@ -638,6 +668,8 @@ fn stream(
     let _streaming = Streaming(fd);
     let mut transcoder =
         Transcoder::new().ok_or_else(|| tr("Preview unavailable (%1)").replace("%1", "JPEG"))?;
+    let compressed = format.pix.pixelformat == v4l2::MJPEG;
+    let mut own = Vec::new();
     let mut last_frame = Instant::now();
     let mut throttle: Option<Instant> = None;
     while !link.stop.load(Ordering::Relaxed) {
@@ -674,7 +706,7 @@ fn stream(
                 last_frame = Instant::now();
             } else if throttle.is_none_or(|last| last.elapsed() >= Duration::from_millis(29)) {
                 throttle = Some(Instant::now());
-                let data = mapping.bytes(buffer.bytesused as usize);
+                let data = taken(mapping, buffer.bytesused as usize, compressed, &mut own);
                 if deliver(&mut transcoder, &format.pix, data, link, picture) {
                     last_frame = Instant::now();
                 }
@@ -685,6 +717,28 @@ fn stream(
         }
     }
     Ok(())
+}
+
+// The frame in a filled buffer, where it is safe to read. A buffer is
+// memory shared with the driver, and a compressed frame says how large its
+// picture is, which the decoder reads more than once: were the frame to
+// change in between, the decoder would write past the room made for the
+// picture. Such a frame is first copied into `own`, which the stream keeps
+// from frame to frame. An uncompressed frame is measured by the negotiated
+// format alone, and its bytes are only ever shades of colour, so it is read
+// in place.
+fn taken<'a>(
+    mapping: &'a Mapping,
+    used: usize,
+    compressed: bool,
+    own: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if compressed {
+        mapping.copy(used, own);
+        own
+    } else {
+        mapping.bytes(used)
+    }
 }
 
 // One whole frame for an interface which is ready for a picture. True when
@@ -714,6 +768,10 @@ fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs::File,
+        os::{fd::FromRawFd, unix::fs::FileExt},
+    };
 
     fn decoded(picture: &[u8]) -> Image<Vec<u8>> {
         turbojpeg::decompress(picture, PixelFormat::RGB).unwrap()
@@ -732,6 +790,18 @@ mod tests {
             format: PixelFormat::RGB,
         };
         turbojpeg::compress(image, 90, subsamp).unwrap().to_vec()
+    }
+    // Memory shared the way a driver's buffer is: what is written to the
+    // file shows in the mapping at once.
+    fn shared(bytes: &[u8]) -> (File, Mapping) {
+        // SAFETY: the name is a terminated string.
+        let fd = unsafe { libc::memfd_create(c"venusctl-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: the descriptor is new and owned by nothing else.
+        let memory = unsafe { File::from_raw_fd(fd) };
+        memory.write_all_at(bytes, 0).unwrap();
+        let mapping = Mapping::new(fd, bytes.len(), 0).unwrap();
+        (memory, mapping)
     }
     fn format(width: u32, height: u32, pixelformat: u32) -> PixFormat {
         PixFormat {
@@ -872,6 +942,91 @@ mod tests {
         let flat = vec![128u8; noise.len()];
         assert!(deliver(&mut transcoder, &fmt, &flat, &link, &count));
         assert!(sent.get() == 1 && waiting());
+    }
+
+    #[test]
+    fn a_compressed_frame_is_decoded_from_a_copy_of_its_own() {
+        let jpeg = sample(640, 360, [10, 120, 230], Subsamp::Sub2x2);
+        let fmt = format(640, 360, v4l2::MJPEG);
+        let (memory, mapping) = shared(&jpeg);
+        // Where a frame says how large its picture is: height, then width.
+        let marker = jpeg.windows(2).position(|pair| pair == [0xff, 0xc0]);
+        let size = marker.unwrap() + 5;
+        assert_eq!(jpeg[size..size + 4], [0x01, 0x68, 0x02, 0x80]);
+        let inflated = [0x10, 0x00, 0x10, 0x00];
+        let mut transcoder = Transcoder::new().unwrap();
+        let mut own = Vec::new();
+
+        // The driver changes its memory once the frame has been taken: the
+        // picture is now claimed to be 4096 by 4096. What was taken is not
+        // affected, and is decoded as the picture which arrived.
+        let data = taken(&mapping, jpeg.len(), true, &mut own);
+        memory.write_all_at(&inflated, size as u64).unwrap();
+        assert!(data == jpeg);
+        let picture = transcoder.frame(&fmt, data, SIZE).unwrap();
+        let header = turbojpeg::read_header(picture).unwrap();
+        assert_eq!((header.width, header.height), (640, 360));
+
+        // The next frame is the changed one, and is taken the same way, into
+        // the room which was made for the first.
+        let room = (own.as_ptr(), own.capacity());
+        let data = taken(&mapping, jpeg.len(), true, &mut own);
+        assert_eq!(data[size..size + 4], inflated);
+        assert!(transcoder.frame(&fmt, data, SIZE).is_ok());
+        assert_eq!((own.as_ptr(), own.capacity()), room);
+
+        // An uncompressed frame is read where it lies.
+        let data = taken(&mapping, jpeg.len(), false, &mut own);
+        assert!(std::ptr::eq(data.as_ptr(), mapping.start.cast()) && data.len() == jpeg.len());
+
+        // A buffer said to hold more than any frame may is not taken at all,
+        // and no room is made for it.
+        memory.set_len(MOST as u64 + 1).unwrap();
+        let large = Mapping::new(memory.as_raw_fd(), MOST + 1, 0).unwrap();
+        let data = taken(&large, MOST + 1, true, &mut own);
+        assert!(data.is_empty());
+        assert_eq!(
+            transcoder.frame(&fmt, data, SIZE).err(),
+            Some(Skipped::Unreadable)
+        );
+        assert_eq!(own.capacity(), room.1);
+    }
+
+    #[test]
+    fn a_buffer_which_cannot_be_mapped_says_why() {
+        // There is no descriptor to map. The reason given is that, and not
+        // what tidying up after the failure would leave behind.
+        let error = Mapping::new(-1, 4096, 0).err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        let reason = |number| failure(&io::Error::from_raw_os_error(number));
+        assert_eq!(failure(&error), reason(libc::EBADF));
+        assert_ne!(failure(&error), reason(libc::EINVAL));
+        assert!(reason(libc::EBUSY).starts_with("Camera in use."));
+    }
+
+    #[test]
+    fn a_wanted_size_of_nothing_gets_the_smallest_picture() {
+        let mut transcoder = Transcoder::new().unwrap();
+        for code in [v4l2::NV12, v4l2::YUYV] {
+            let nv12 = code == v4l2::NV12;
+            let mut fmt = format(128, 72, code);
+            fmt.bytesperline = fmt.width * if nv12 { 1 } else { 2 };
+            let rows = vec![128u8; fmt.bytesperline as usize * if nv12 { 108 } else { 72 }];
+            for want in [(0, 0), (0, 432), (768, 0)] {
+                let picture = transcoder.frame(&fmt, &rows, want).unwrap();
+                let header = turbojpeg::read_header(picture).unwrap();
+                assert_eq!((header.width, header.height), (2, 2), "{want:?}");
+            }
+        }
+        let frame = sample(640, 360, [200, 40, 90], Subsamp::Sub2x1);
+        let picture = transcoder.frame(&format(640, 360, v4l2::MJPEG), &frame, (0, 0));
+        let header = turbojpeg::read_header(picture.unwrap()).unwrap();
+        assert_eq!((header.width, header.height), (80, 45));
+        let dot = turbojpeg::read_header(transcoder.bars((0, 0)).unwrap()).unwrap();
+        assert_eq!((dot.width, dot.height), (1, 1));
+        assert_eq!(fit((1920, 1080), (0, 0)), (1, 1));
+        assert_eq!(fit((1920, 1080), (0, 432)), (1, 1));
+        assert_eq!(fit((1920, 1080), (768, 0)), (2, 1));
     }
 
     #[test]
@@ -1037,6 +1192,16 @@ mod tests {
             fmt.bytesperline = fmt.width * if code == v4l2::YUYV { 2 } else { 1 };
             fmt.colorspace = v4l2::REC709;
             let data = std::fs::read(&file).unwrap();
+            // What taking the frame out of the driver's memory costs, with
+            // four buffers in turn as a stream has them.
+            let buffers: Vec<_> = (0..4).map(|_| shared(&data)).collect();
+            let (mut own, mut best) = (Vec::new(), Duration::MAX);
+            for (_, mapping) in buffers.iter().cycle().take(100) {
+                let started = Instant::now();
+                mapping.copy(data.len(), &mut own);
+                best = best.min(started.elapsed());
+            }
+            println!("{name}: {} bytes copied in {best:?}", data.len());
             for want in [(350, 197), (700, 394), SIZE, (1440, 810)] {
                 let mut bytes = 0;
                 let mut best = Duration::MAX;
