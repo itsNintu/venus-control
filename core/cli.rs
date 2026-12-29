@@ -190,7 +190,7 @@ fn command(mut args: Vec<&str>, json: bool, out: &mut String) -> Result<i32, Fai
             return Ok(0);
         }
         ["bar", action @ ("install" | "remove" | "setup")] => return Ok(bar::run(action, json)),
-        ["skill", "install"] => return skill(&home(), json, out),
+        ["skill", "install"] => return skill(&home(env::var_os("HOME")), json, out),
         _ => {}
     }
     // The other flags only count from here on, so `--help --demo` is no call
@@ -235,11 +235,10 @@ fn command(mut args: Vec<&str>, json: bool, out: &mut String) -> Result<i32, Fai
     }
 }
 
-// The home folder as Qt names it: the variable read the way an argument is,
-// the root when it says nothing, and the path cleaned.
-fn home() -> String {
-    let home = env::var_os("HOME").unwrap_or_default();
-    let home = device::text(home.as_bytes());
+// The home folder as Qt names it, given what HOME holds: read the way an
+// argument is, the root when it says nothing, and the path cleaned.
+fn home(variable: Option<OsString>) -> String {
+    let home = device::text(variable.unwrap_or_default().as_bytes());
     clean(if home.is_empty() { "/" } else { &home })
 }
 
@@ -1092,6 +1091,84 @@ mod tests {
             Err("Cannot create skill directory".into())
         );
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn home_is_named_as_the_original_named_it() {
+        let named = |held: &[u8]| home(Some(OsString::from_vec(held.to_vec())));
+        assert_eq!(home(None), "/");
+        assert_eq!(named(b""), "/");
+        assert_eq!(named(b"\xef\xbb\xbf"), "/");
+        assert_eq!(named(b"/home/me/"), "/home/me");
+        assert_eq!(named(b"\xef\xbb\xbf/home//me"), "/home/me");
+        assert_eq!(named(b"/home/\xe2\x82/x/.."), "/home/\u{fffd}\u{fffd}");
+        // What the original made of each of these when HOME held it.
+        for (path, expected) in [
+            ("/", "/"),
+            ("//", "/"),
+            ("/.", "/"),
+            ("/a", "/a"),
+            ("/a/", "/a"),
+            ("/a//b", "/a/b"),
+            ("//a//b//", "/a/b"),
+            ("/./a", "/a"),
+            ("/a/.", "/a"),
+            ("/a/./b", "/a/b"),
+            ("/a/b/..", "/a"),
+            ("/a/b/../", "/a"),
+            ("/a/..", "/"),
+            ("/.a/..", "/"),
+            ("/a/b/../../c/./d//", "/c/d"),
+            ("/a/...", "/a/..."),
+            ("/a/..b/.c", "/a/..b/.c"),
+            ("a", "a"),
+            ("a/", "a"),
+            ("./a", "a"),
+            ("a/.", "a"),
+            ("a//b", "a/b"),
+            ("a/./b", "a/b"),
+            ("a/b/../c", "a/c"),
+            ("a/b/../../c", "c"),
+            ("x/../a", "a"),
+            ("x/..//a", "a"),
+            ("a b/../c", "c"),
+            ("\u{e9}/../\u{fc}", "\u{fc}"),
+            ("a/..b", "a/..b"),
+            ("a/b..", "a/b.."),
+            (".a", ".a"),
+            ("...", "..."),
+            (" ", " "),
+            // Nothing is left, which names the folder the program runs in.
+            (".", "."),
+            ("./", "."),
+            (".//", "."),
+            ("a/..", "."),
+            // Two dots with nothing above them stay, at the root as well.
+            ("..", ".."),
+            ("../", ".."),
+            ("./..", ".."),
+            ("../a", "../a"),
+            ("../..", "../.."),
+            ("../../a/..", "../.."),
+            ("a/../..", ".."),
+            ("a/../../b", "../b"),
+            ("a/b/../../../c/..", ".."),
+            ("/..", "/.."),
+            ("/../..", "/../.."),
+            ("/../a", "/../a"),
+            ("/a/../..", "/.."),
+            ("/a/../../b", "/../b"),
+            ("/a/b/c/../../../..", "/.."),
+            // Slashes which follow dots that were dropped or kept are not all
+            // merged.
+            ("/a/..//b", "//b"),
+            ("/a//..//b", "//b"),
+            ("/..//a", "/..//a"),
+            ("..//a", "..//a"),
+            ("..///a//b", "..//a/b"),
+        ] {
+            assert_eq!(clean(path), expected, "{path:?}");
+        }
     }
 
     #[test]
