@@ -197,6 +197,7 @@ pub struct Transcoder {
     encoder: Compressor,
     pixels: Vec<u8>,
     smaller: Vec<u8>,
+    trimmed: bool,
     picture: Vec<u8>,
 }
 
@@ -206,6 +207,7 @@ impl Transcoder {
             encoder: Compressor::new().ok()?,
             pixels: Vec::new(),
             smaller: Vec::new(),
+            trimmed: false,
             picture: Vec::new(),
         })
     }
@@ -231,6 +233,13 @@ impl Transcoder {
         data: &[u8],
         want: (u32, u32),
     ) -> Option<((usize, usize), Subsamp)> {
+        // A frame is decoded over the one before it, as that one was decoded
+        // and not as it was then made smaller: a decoder can stop at a damaged
+        // frame and still call it decoded, and what it did not write shows
+        // what was there.
+        if mem::take(&mut self.trimmed) {
+            mem::swap(&mut self.pixels, &mut self.smaller);
+        }
         let (width, height) = (format.width as usize, format.height as usize);
         if data.is_empty() || data.len() > MOST || width > EDGE || height > EDGE {
             return None;
@@ -443,6 +452,7 @@ impl Transcoder {
             blend(red, wide.0, wide, scale, part, redder);
         }
         mem::swap(&mut self.pixels, &mut self.smaller);
+        self.trimmed = true;
         Some(small)
     }
 
@@ -1076,6 +1086,32 @@ mod tests {
         }
         // The transcoder keeps working after a bad frame.
         assert_eq!(skipped(&fmt, &frame), None);
+    }
+
+    #[test]
+    fn a_frame_which_was_not_decoded_shows_the_one_before() {
+        // A scan which names a table that does not exist stops the decoder
+        // once it has warned of something else, and the decoder then reports
+        // the warning alone: a frame decoded, of which nothing was written.
+        let fmt = format(1920, 1080, v4l2::MJPEG);
+        for subsamp in [Subsamp::Sub2x1, Subsamp::Sub2x2] {
+            let good = quartered(1920, 1080, subsamp);
+            let mut damaged = sample(1920, 1080, [255; 3], subsamp);
+            let scan = damaged
+                .windows(2)
+                .position(|marker| marker == [0xff, 0xda])
+                .unwrap();
+            damaged[scan + 10..scan + 12].copy_from_slice(&[0xff, 0xd7]);
+            // Blended down to the size it is shown at, and sent as decoded.
+            for want in [(560, 315), (640, 360)] {
+                let mut transcoder = Transcoder::new().unwrap();
+                let before = transcoder.frame(&fmt, &good, want).unwrap().to_vec();
+                match transcoder.frame(&fmt, &damaged, want) {
+                    Ok(picture) => assert!(picture == before, "{subsamp:?} at {want:?}"),
+                    Err(skipped) => assert_eq!(skipped, Skipped::Unreadable),
+                }
+            }
+        }
     }
 
     #[test]
