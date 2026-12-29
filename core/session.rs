@@ -1328,7 +1328,7 @@ pub fn run(demo: bool) -> i32 {
     }
     let out = |line: &str| {
         let mut out = io::stdout().lock();
-        out.write_all(line.as_bytes())
+        out.write_all(json::ascii(line).as_bytes())
             .and_then(|()| out.write_all(b"\n"))
             .and_then(|()| out.flush())
             .is_ok()

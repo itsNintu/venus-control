@@ -179,6 +179,11 @@ Item {
         failed = true
         frame("")
     }
+    // The program can no longer be made sense of, or never said a word.
+    function abandon() {
+        if (requested && !closing) fail()
+        if (running) halt()
+    }
     function exited() {
         startup.stop()
         farewell.stop()
@@ -193,10 +198,7 @@ Item {
     Timer {
         id: startup
         interval: 4500
-        onTriggered: {
-            client.fail()
-            if (client.running) client.halt()
-        }
+        onTriggered: client.abandon()
     }
     // A final camera write may still be finishing. Never wait on it for good.
     Timer {

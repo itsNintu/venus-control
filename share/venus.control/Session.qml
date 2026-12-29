@@ -12,6 +12,8 @@ Venus.Client {
     property bool asked: false
     running: asked
     function ended() {
+        output.reset()
+        overdue.stop()
         if (!asked) return
         asked = false
         exited()
@@ -23,16 +25,27 @@ Venus.Client {
     onWrite: line => helper.write(line + "\n")
     onHalt: {
         helper.running = false
+        if (helper.running) overdue.restart()
         // Nothing is left to end of one stopped before it was started.
-        if (!helper.running) ended()
+        else ended()
     }
     Process {
         id: helper
         command: ["venusctl", session.demoMode ? "demo" : "watch"]
         stdinEnabled: true
-        stdout: SplitParser { onRead: line => session.receive(line) }
+        stdout: Lines {
+            id: output
+            onLine: text => session.receive(text)
+            onBroken: session.abandon()
+        }
         onExited: session.ended()
         // The only word of a program that could not be started.
         onRunningChanged: if (!running) session.ended()
+    }
+    // Told to stop, the core leaves within 2.5 s. One that has not is stuck.
+    Timer {
+        id: overdue
+        interval: 4000
+        onTriggered: helper.signal(9)
     }
 }

@@ -319,6 +319,25 @@ pub fn compact(value: &Value) -> String {
     out
 }
 
+/// The same line in ASCII. The dropdown reads the pipe in pieces and decodes
+/// each by itself, so none may end inside a character.
+pub fn ascii(line: &str) -> Cow<'_, str> {
+    if line.is_ascii() {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len() * 2);
+    for character in line.chars() {
+        if character.is_ascii() {
+            out.push(character);
+            continue;
+        }
+        for unit in character.encode_utf16(&mut [0; 2]) {
+            let _ = write!(out, "\\u{unit:04x}");
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Four-space indented text which ends in a newline: the format of saved
 /// presets and of `--json` output.
 pub fn indented(value: &Value) -> String {
@@ -359,6 +378,17 @@ mod tests {
         assert_eq!(parse(b"\xef\xbb\xbf{\"a\":1}").unwrap(), json!({"a": 1}));
         assert!(parse(b"{\"a\":\"\xff\"}").is_none());
         assert!(parse(b"[\"\xed\xa0\x80\"]").is_none());
+    }
+
+    #[test]
+    fn a_line_in_ascii_reads_the_same() {
+        let value = json!({"B\u{fc}ro": ["\u{1f600} \"\\", "\u{7f}\u{80}\u{ffff}", 1.5]});
+        let line = compact(&value);
+        let plain = ascii(&line);
+        assert!(!line.is_ascii() && plain.is_ascii());
+        assert!(plain.contains(r#""B\u00fcro":["\ud83d\ude00 \"\\""#));
+        assert_eq!(parse(plain.as_bytes()).unwrap(), value);
+        assert!(matches!(ascii("@1 /9j/4AAQ"), Cow::Borrowed(_)));
     }
 
     #[test]
