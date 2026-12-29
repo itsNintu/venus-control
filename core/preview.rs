@@ -96,6 +96,15 @@ fn shrink(plane: &Plane, block: (usize, usize), size: (usize, usize), out: &mut 
     }
 }
 
+/// Why a frame from the camera gave no picture.
+#[derive(Debug, PartialEq)]
+pub enum Skipped {
+    /// It is not a frame of the stream's format which can be shown.
+    Unreadable,
+    /// It was read, but no picture of it is small enough to send.
+    Oversize,
+}
+
 /// Turns camera frames into pictures for the interface.
 pub struct Transcoder {
     encoder: Compressor,
@@ -112,9 +121,27 @@ impl Transcoder {
         })
     }
 
-    /// One frame in the stream's format as a JPEG which fills `want`.
-    /// Nothing for a frame which cannot be shown.
-    pub fn frame(&mut self, format: &PixFormat, data: &[u8], want: (u32, u32)) -> Option<&[u8]> {
+    /// One frame in the stream's format as a JPEG which fills `want`, or
+    /// why there is no picture of it.
+    pub fn frame(
+        &mut self,
+        format: &PixFormat,
+        data: &[u8],
+        want: (u32, u32),
+    ) -> Result<&[u8], Skipped> {
+        let (size, subsamp) = self.planes(format, data, want).ok_or(Skipped::Unreadable)?;
+        let length = self.encode(size, subsamp).ok_or(Skipped::Oversize)?;
+        Ok(&self.picture[..length])
+    }
+
+    // The frame as colour planes in `pixels`, no larger than the picture
+    // needs them: their size and how the colours are sampled.
+    fn planes(
+        &mut self,
+        format: &PixFormat,
+        data: &[u8],
+        want: (u32, u32),
+    ) -> Option<((usize, usize), Subsamp)> {
         let (width, height) = (format.width as usize, format.height as usize);
         if data.is_empty() || data.len() > 64 * 1024 * 1024 || width > EDGE || height > EDGE {
             return None;
@@ -122,17 +149,16 @@ impl Transcoder {
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
             return None;
         }
-        let length = match format.pixelformat {
-            v4l2::MJPEG => self.compressed(data, want)?,
-            v4l2::NV12 | v4l2::YUYV => self.raw(format, data, want)?,
-            _ => return None,
-        };
-        Some(&self.picture[..length])
+        match format.pixelformat {
+            v4l2::MJPEG => self.compressed(data, want),
+            v4l2::NV12 | v4l2::YUYV => self.raw(format, data, want),
+            _ => None,
+        }
     }
 
     // The decoder itself produces the smaller picture, in the camera's own
     // colour planes, which are compressed again without a colour conversion.
-    fn compressed(&mut self, data: &[u8], want: (u32, u32)) -> Option<usize> {
+    fn compressed(&mut self, data: &[u8], want: (u32, u32)) -> Option<((usize, usize), Subsamp)> {
         // Cameras pad and truncate frames: show what arrived, as before. A
         // decoder which has read one frame cannot tell a later frame without
         // a header from a damaged one, so each frame gets its own.
@@ -167,12 +193,17 @@ impl Transcoder {
             subsamp: header.subsamp,
         };
         decoder.decompress_to_yuv(data, planes).ok()?;
-        self.encode((width, height), header.subsamp)
+        Some(((width, height), header.subsamp))
     }
 
     // An uncompressed frame is reduced in the camera's own planes, which are
     // then adjusted to the range and colour matrix a JPEG is defined in.
-    fn raw(&mut self, format: &PixFormat, data: &[u8], want: (u32, u32)) -> Option<usize> {
+    fn raw(
+        &mut self,
+        format: &PixFormat,
+        data: &[u8],
+        want: (u32, u32),
+    ) -> Option<((usize, usize), Subsamp)> {
         let nv12 = format.pixelformat == v4l2::NV12;
         let (width, height, stride) = (
             format.width as usize,
@@ -271,10 +302,11 @@ impl Transcoder {
         ) {
             colours.apply(luma, blue, red, size.0);
         }
-        self.encode(size, Subsamp::Sub2x2)
+        Some((size, Subsamp::Sub2x2))
     }
 
-    // Compress the planes in `pixels`, more coarsely if the result is too large.
+    // Compress the planes in `pixels`, more coarsely if the result is too
+    // large. Nothing when it is too large even then.
     fn encode(&mut self, size: (usize, usize), subsamp: Subsamp) -> Option<usize> {
         let (width, height) = size;
         self.encoder.set_subsamp(subsamp).ok()?;
@@ -642,14 +674,9 @@ fn stream(
                 last_frame = Instant::now();
             } else if throttle.is_none_or(|last| last.elapsed() >= Duration::from_millis(29)) {
                 throttle = Some(Instant::now());
-                let size = link.size.load(Ordering::Relaxed);
-                let want = ((size >> 32) as u32, size as u32);
-                if let Some(jpeg) =
-                    transcoder.frame(&format.pix, mapping.bytes(buffer.bytesused as usize), want)
-                {
+                let data = mapping.bytes(buffer.bytesused as usize);
+                if deliver(&mut transcoder, &format.pix, data, link, picture) {
                     last_frame = Instant::now();
-                    link.drawn.store(false, Ordering::Relaxed);
-                    picture(line(jpeg));
                 }
             }
         }
@@ -658,6 +685,30 @@ fn stream(
         }
     }
     Ok(())
+}
+
+// One whole frame for an interface which is ready for a picture. True when
+// the frame shows that video is arriving, whether or not a picture went out.
+fn deliver(
+    transcoder: &mut Transcoder,
+    format: &PixFormat,
+    data: &[u8],
+    link: &Link,
+    picture: &dyn Fn(String),
+) -> bool {
+    let size = link.size.load(Ordering::Relaxed);
+    let want = ((size >> 32) as u32, size as u32);
+    match transcoder.frame(format, data, want) {
+        Ok(jpeg) => {
+            link.drawn.store(false, Ordering::Relaxed);
+            picture(line(jpeg));
+            true
+        }
+        // The camera is sending video, only with more detail than one picture
+        // can carry. Nothing is owed for it, and the next frame may fit.
+        Err(Skipped::Oversize) => true,
+        Err(Skipped::Unreadable) => false,
+    }
 }
 
 #[cfg(test)]
@@ -717,14 +768,12 @@ mod tests {
             let mid = pixel(&frame, 50, 50);
             assert!((120..=140).contains(&mid[1]), "{mid:?}");
             assert!(mid[1].abs_diff(mid[2]) < 4);
-            assert!(
-                transcoder
-                    .frame(&fmt, &rows[..rows.len() - 1], (1440, 1080))
-                    .is_none()
-            );
+            let short = transcoder.frame(&fmt, &rows[..rows.len() - 1], (1440, 1080));
+            assert_eq!(short.err(), Some(Skipped::Unreadable));
         }
         fmt.pixelformat = v4l2::fourcc(b"BGR3");
-        assert!(transcoder.frame(&fmt, &green, (1440, 1080)).is_none());
+        let unknown = transcoder.frame(&fmt, &green, (1440, 1080));
+        assert_eq!(unknown.err(), Some(Skipped::Unreadable));
     }
 
     #[test]
@@ -770,28 +819,59 @@ mod tests {
         assert!(
             transcoder
                 .frame(&fmt, &frame[..frame.len() * 2 / 3], SIZE)
-                .is_some()
+                .is_ok()
         );
-        assert!(transcoder.frame(&fmt, &frame[..40], SIZE).is_none());
-        assert!(transcoder.frame(&fmt, b"not a picture", SIZE).is_none());
-        assert!(transcoder.frame(&fmt, &[], SIZE).is_none());
-        assert!(
-            transcoder
-                .frame(&format(0, 360, v4l2::MJPEG), &frame, SIZE)
-                .is_none()
-        );
-        assert!(
-            transcoder
-                .frame(&format(641, 360, v4l2::MJPEG), &frame, SIZE)
-                .is_none()
-        );
-        assert!(
-            transcoder
-                .frame(&format(8192, 360, v4l2::MJPEG), &frame, SIZE)
-                .is_none()
-        );
+        let mut skipped = |fmt: &PixFormat, data: &[u8]| transcoder.frame(fmt, data, SIZE).err();
+        assert_eq!(skipped(&fmt, &frame[..40]), Some(Skipped::Unreadable));
+        assert_eq!(skipped(&fmt, b"not a picture"), Some(Skipped::Unreadable));
+        assert_eq!(skipped(&fmt, &[]), Some(Skipped::Unreadable));
+        for (width, height) in [(0, 360), (641, 360), (8192, 360)] {
+            let fmt = format(width, height, v4l2::MJPEG);
+            assert_eq!(skipped(&fmt, &frame), Some(Skipped::Unreadable));
+        }
         // The transcoder keeps working after a bad frame.
-        assert!(transcoder.frame(&fmt, &frame, SIZE).is_some());
+        assert_eq!(skipped(&fmt, &frame), None);
+    }
+
+    #[test]
+    fn a_frame_too_detailed_to_send_still_counts_as_video() {
+        // Noise is the most detail a frame can hold. Drawn at full size, no
+        // picture of it comes near the limit at either quality.
+        let mut seed = 1u32;
+        let noise: Vec<u8> = (0..1920 * 1080 * 3 / 2)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut fmt = format(1920, 1080, v4l2::NV12);
+        fmt.bytesperline = 1920;
+        fmt.quantization = v4l2::FULL_RANGE;
+        let mut transcoder = Transcoder::new().unwrap();
+        let large = bounded(u32::MAX, u32::MAX);
+        let whole = transcoder.frame(&fmt, &noise, large);
+        assert_eq!(whole.err(), Some(Skipped::Oversize));
+
+        let link = Link {
+            stop: AtomicBool::new(false),
+            drawn: AtomicBool::new(true),
+            size: AtomicU64::new(pack(large)),
+        };
+        let sent = std::cell::Cell::new(0);
+        let count = |_: String| sent.set(sent.get() + 1);
+        let waiting = || !link.drawn.load(Ordering::Relaxed);
+        // The camera is plainly sending video, so the stream must not end
+        // for want of it. Nothing went out, and the next frame is tried.
+        assert!(deliver(&mut transcoder, &fmt, &noise, &link, &count));
+        assert!(sent.get() == 0 && !waiting());
+        // A frame which cannot be read is no sign of video.
+        let short = &noise[..noise.len() - 1];
+        assert!(!deliver(&mut transcoder, &fmt, short, &link, &count));
+        assert!(sent.get() == 0 && !waiting());
+        // One which fits is sent, and the interface's word on it awaited.
+        let flat = vec![128u8; noise.len()];
+        assert!(deliver(&mut transcoder, &fmt, &flat, &link, &count));
+        assert!(sent.get() == 1 && waiting());
     }
 
     #[test]

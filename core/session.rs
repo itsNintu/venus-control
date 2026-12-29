@@ -22,6 +22,9 @@
 //! Only these typed operations cross the pipe: no file names, shell commands
 //! or raw camera messages. Anything else ends the session with status 2. An
 //! operation the camera cannot take right now is ignored.
+//!
+//! A fault in this program ends the session with status 101, the one Rust
+//! gives a panic, once the panic has been reported on standard error.
 
 use crate::{
     camera::{self, Outcome},
@@ -41,6 +44,8 @@ use std::{
     ffi::CString,
     fs,
     io::{self, Read, Write},
+    os::fd::RawFd,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -50,6 +55,10 @@ use std::{
 
 const LINE: usize = 4096;
 const HISTORY: usize = 80;
+// The status of a session which a fault in this program has ended.
+const FAULT: i32 = 101;
+// How long a session which has to leave waits for work with the camera.
+const GRACE: Duration = Duration::from_millis(2500);
 
 enum Event {
     /// Every whole line of one read, so a burst is taken in as one.
@@ -65,6 +74,36 @@ enum Event {
     Authorized(bool),
     Picture(String),
     Stream(String),
+    /// A worker died of a bug in this program and will never answer.
+    Fault(Work),
+    /// A session ending after a fault has waited long enough for the camera.
+    Overdue,
+}
+
+/// What is done away from the conversation, on a thread of its own.
+#[derive(Clone, Copy)]
+enum Work {
+    Camera,
+    Details,
+    Modes,
+    Firmware,
+}
+
+/// Applies a change to the camera's settings and reads them back: the
+/// camera itself, the simulated one, or a stand-in for either in tests.
+type Exchange = fn(&Device, &Value, &Value) -> Outcome;
+
+// Work which would hold up the conversation is done on a thread of its own
+// and answered with an event. A worker which dies of a bug in this program
+// says so instead, after the panic has been reported as usual: nothing else
+// would ever end the wait for its answer. Unwinding has by then released
+// whatever the worker held of the camera.
+fn worker(events: &Sender<Event>, work: Work, task: impl FnOnce() -> Event + Send + 'static) {
+    let events = events.clone();
+    thread::spawn(move || {
+        let answer = panic::catch_unwind(AssertUnwindSafe(task)).unwrap_or(Event::Fault(work));
+        let _ = events.send(answer);
+    });
 }
 
 #[derive(Deserialize)]
@@ -142,6 +181,7 @@ struct Session {
     config: Option<PathBuf>,
 
     device: Device,
+    exchange: Exchange,
     state: Value,
     request: Value,
     queued: Value,
@@ -196,6 +236,11 @@ impl Session {
             demo,
             config,
             device: Device::default(),
+            exchange: if demo {
+                |_, state, patch| camera::demo(state, patch)
+            } else {
+                camera::run
+            },
             state: json::object(),
             request: json::object(),
             queued: json::object(),
@@ -391,7 +436,7 @@ impl Session {
                 self.finish();
             }
             Event::Closed | Event::Signal if !self.closing => self.finish(),
-            Event::Overlong | Event::Closed | Event::Signal | Event::Hotplug => {}
+            Event::Overlong | Event::Closed | Event::Signal | Event::Hotplug | Event::Overdue => {}
             Event::Camera(outcome) => self.finished(outcome),
             Event::Details(info) => self.details_read(info),
             Event::Modes(modes) => self.modes_read(modes),
@@ -404,7 +449,33 @@ impl Session {
             Event::Authorized(granted) => self.authorized(granted),
             Event::Picture(line) => self.picture(line),
             Event::Stream(error) => self.stream_ended(error),
+            Event::Fault(work) => self.fault(work),
         }
+    }
+
+    // A worker which died leaves a question nothing will ever answer, and the
+    // interface would show busy for good. The session ends with a failure
+    // status instead, as the original's process did when a task failed, and
+    // the interface offers to start again. It leaves the way it always does:
+    // the capture is stopped in order, and work another thread has on its way
+    // to the camera gets a moment to finish rather than being cut off.
+    fn fault(&mut self, work: Work) {
+        match work {
+            Work::Camera => self.working = false,
+            Work::Details => self.inspecting = false,
+            Work::Modes => self.loading = false,
+            // Leaving never waits for the listing.
+            Work::Firmware => {}
+        }
+        if self.code != FAULT {
+            self.code = FAULT;
+            let events = self.events.clone();
+            thread::spawn(move || {
+                thread::sleep(GRACE);
+                let _ = events.send(Event::Overdue);
+            });
+        }
+        self.finish();
     }
 
     fn input(&mut self, line: &[u8]) {
@@ -571,19 +642,9 @@ impl Session {
         self.working = true;
         self.error.clear();
         self.dirty = true;
-        let (events, device, state, demo) = (
-            self.events.clone(),
-            self.device.clone(),
-            self.state.clone(),
-            self.demo,
-        );
-        thread::spawn(move || {
-            let outcome = if demo {
-                camera::demo(&state, &patch)
-            } else {
-                camera::run(&device, &state, &patch)
-            };
-            let _ = events.send(Event::Camera(outcome));
+        let (device, state, exchange) = (self.device.clone(), self.state.clone(), self.exchange);
+        worker(&self.events, Work::Camera, move || {
+            Event::Camera(exchange(&device, &state, &patch))
         });
     }
 
@@ -821,14 +882,9 @@ impl Session {
             json::set(&mut self.info, "microphone", mic);
         }
         self.dirty = true;
-        let (events, camera, previous, demo) = (
-            self.events.clone(),
-            self.device.clone(),
-            self.info.clone(),
-            self.demo,
-        );
+        let (camera, previous, demo) = (self.device.clone(), self.info.clone(), self.demo);
         let key = key.to_owned();
-        thread::spawn(move || {
+        worker(&self.events, Work::Details, move || {
             // A mixer edit must neither query HID nor touch the imaging history.
             let mut info = match (key.is_empty(), demo) {
                 (false, _) => previous.clone(),
@@ -841,7 +897,7 @@ impl Session {
                 microphone::run(&camera, &key, value)
             };
             json::set(&mut info, "microphone", mic);
-            let _ = events.send(Event::Details(info));
+            Event::Details(info)
         });
     }
 
@@ -871,9 +927,9 @@ impl Session {
             ..Listing::default()
         };
         self.checking = true;
-        let (events, check) = (self.events.clone(), self.check);
-        thread::spawn(move || {
-            let _ = events.send(Event::Firmware(check, firmware::fetch()));
+        let check = self.check;
+        worker(&self.events, Work::Firmware, move || {
+            Event::Firmware(check, firmware::fetch())
         });
     }
 
@@ -975,9 +1031,9 @@ impl Session {
             self.queried = self.device.clone();
             self.loading = true;
             self.dirty = true;
-            let (events, camera) = (self.events.clone(), self.device.clone());
-            thread::spawn(move || {
-                let _ = events.send(Event::Modes(VideoModes::run(&camera, &id)));
+            let camera = self.device.clone();
+            worker(&self.events, Work::Modes, move || {
+                Event::Modes(VideoModes::run(&camera, &id))
             });
         }
     }
@@ -1070,9 +1126,13 @@ impl Session {
     }
 
     // No file, local web server or camera in the interface. A preview is
-    // opt-in, with one compressed picture in flight at a time.
+    // opt-in, with one compressed picture in flight at a time. A picture which
+    // arrives while the last one is still being drawn is dropped, as the first
+    // of a stream restarted for another resolution may be. The capture reads
+    // on once the interface has said `ready`.
     fn picture(&mut self, line: String) {
         if !self.closing
+            && !self.awaiting
             && self
                 .capture
                 .as_ref()
@@ -1115,14 +1175,7 @@ impl Session {
     }
 }
 
-fn serve(
-    demo: bool,
-    config: Option<PathBuf>,
-    events: Sender<Event>,
-    inbox: &Receiver<Event>,
-    out: Box<dyn FnMut(&str) -> bool>,
-) -> i32 {
-    let mut session = Session::new(demo, config, events, out);
+fn serve(mut session: Session, inbox: &Receiver<Event>) -> i32 {
     session.refresh();
     if session.camera == 0 {
         session.refresh_modes();
@@ -1130,7 +1183,7 @@ fn serve(
     session.camera = 0;
     session.dirty = true;
     let mut rescan: Option<Instant> = None;
-    loop {
+    'session: loop {
         session.settle();
         if session.closing && session.idle() {
             break;
@@ -1153,6 +1206,8 @@ fn serve(
             match event {
                 // Device nodes appear in bursts. Look once they have settled.
                 Event::Hotplug => rescan = Some(Instant::now() + Duration::from_millis(300)),
+                // The camera has had its moment since the fault. Never linger.
+                Event::Overdue => break 'session,
                 event => session.handle(event),
             }
             match inbox.try_recv() {
@@ -1166,7 +1221,9 @@ fn serve(
 }
 
 // Whole lines as they arrive. A line longer than the limit ends the reading.
-fn requests(mut input: impl Read, events: &Sender<Event>) {
+// So does a failed read, but not one from a pipe which was left non-blocking
+// and has nothing yet: `wait` returns when it is worth reading again.
+fn requests(mut input: impl Read, wait: impl Fn() -> bool, events: &Sender<Event>) {
     let mut buffer = Vec::new();
     let mut block = [0u8; 4096];
     loop {
@@ -1174,6 +1231,7 @@ fn requests(mut input: impl Read, events: &Sender<Event>) {
             Ok(0) => break,
             Ok(count) => buffer.extend_from_slice(&block[..count]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && wait() => continue,
             Err(_) => break,
         }
         let (mut lines, mut overlong) = (Vec::new(), false);
@@ -1192,6 +1250,19 @@ fn requests(mut input: impl Read, events: &Sender<Event>) {
         }
     }
     let _ = events.send(Event::Closed);
+}
+
+// Wait until the descriptor has something to read or has reached its end.
+// False when no waiting can be done.
+fn readable(fd: RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for the call.
+    let ready = unsafe { libc::poll(&mut poll, 1, -1) };
+    ready >= 0 || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
 }
 
 // What a file manager, udev or a permission change does to a device node.
@@ -1237,7 +1308,7 @@ pub fn run(demo: bool) -> i32 {
     i18n::follow();
     let (events, inbox) = unbounded();
     let input = events.clone();
-    thread::spawn(move || requests(io::stdin().lock(), &input));
+    thread::spawn(move || requests(io::stdin().lock(), || readable(libc::STDIN_FILENO), &input));
     if !demo {
         let watcher = events.clone();
         thread::spawn(move || hotplug(&watcher));
@@ -1250,7 +1321,7 @@ pub fn run(demo: bool) -> i32 {
             if signals.forever().next().is_some() {
                 // Finish what the camera was asked to do, but never linger.
                 let _ = stop.send(Event::Signal);
-                thread::sleep(Duration::from_millis(2500));
+                thread::sleep(GRACE);
                 std::process::exit(1);
             }
         });
@@ -1262,15 +1333,17 @@ pub fn run(demo: bool) -> i32 {
             .and_then(|()| out.flush())
             .is_ok()
     };
-    serve(demo, None, events, &inbox, Box::new(out))
+    serve(Session::new(demo, None, events, Box::new(out)), &inbox)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
+    use crossbeam_channel::TryRecvError;
     use std::{
         collections::VecDeque,
+        os::fd::{AsRawFd, FromRawFd},
         sync::atomic::{AtomicU32, Ordering},
     };
 
@@ -1296,6 +1369,11 @@ mod tests {
         /// A session which finds these requests waiting as it starts, so
         /// they are read before the camera has answered anything.
         fn after(requests: &[(&str, Value)]) -> Self {
+            Self::with(requests, |_| {})
+        }
+
+        /// The same, with something about the session arranged beforehand.
+        fn with(requests: &[(&str, Value)], prepare: fn(&mut Session)) -> Self {
             static COUNT: AtomicU32 = AtomicU32::new(0);
             let name = format!(
                 "venusctl-session-{}-{}",
@@ -1326,7 +1404,9 @@ mod tests {
             }
             remote.server = Some(thread::spawn(move || {
                 let out = move |line: &str| out.send(line.to_owned()).is_ok();
-                serve(true, Some(config), sender, &inbox, Box::new(out))
+                let mut session = Session::new(true, Some(config), sender, Box::new(out));
+                prepare(&mut session);
+                serve(session, &inbox)
             }));
             remote
         }
@@ -1894,6 +1974,130 @@ mod tests {
         assert_eq!(server.join().unwrap(), 0);
     }
 
+    // A camera whose code has a bug: taking a change makes it panic.
+    fn broken(_: &Device, state: &Value, patch: &Value) -> Outcome {
+        assert!(empty(patch), "a bug in the camera code");
+        camera::demo(state, patch)
+    }
+
+    #[test]
+    fn a_worker_which_dies_ends_the_session_with_a_failure_status() {
+        let mut remote = Remote::with(&[], |session| session.exchange = broken);
+        assert!(remote.settled()["online"].flag(false));
+        let edit = remote.line("set", json!({"key": "zoom", "value": 2}));
+        remote.write(&[&edit]);
+        // No answer to the edit will ever come. The session must not stay
+        // busy over it for good, deaf even to being closed.
+        let (code, rest) = remote.code();
+        assert_eq!(code, FAULT);
+        assert!(rest.len() <= 1, "{rest:?}");
+
+        // The same wherever the bug is.
+        for work in [Work::Details, Work::Modes, Work::Firmware] {
+            let (remote, _) = Remote::online();
+            worker(&remote.events, work, || panic!("a bug in this work"));
+            assert_eq!(remote.code().0, FAULT);
+        }
+
+        // It leaves at once: the answer which cannot come is not waited for.
+        for work in [Work::Camera, Work::Details, Work::Modes] {
+            let (events, _inbox) = unbounded();
+            let mut session = Session::new(true, None, events, Box::new(|_| true));
+            match work {
+                Work::Camera => session.working = true,
+                Work::Details => session.inspecting = true,
+                _ => session.loading = true,
+            }
+            assert!(!session.idle());
+            session.fault(work);
+            assert!(session.closing && session.idle() && session.code == FAULT);
+        }
+    }
+
+    /// Held by a test for as long as its camera should keep a change waiting.
+    static HOLD: Mutex<()> = Mutex::new(());
+
+    // A camera which is slow to take a change.
+    fn slow(_: &Device, state: &Value, patch: &Value) -> Outcome {
+        if !empty(patch) {
+            drop(HOLD.lock());
+        }
+        camera::demo(state, patch)
+    }
+
+    #[test]
+    fn a_fault_waits_for_camera_work_but_never_for_long() {
+        // Another worker dies while the camera is taking an edit.
+        let begin = || {
+            let mut remote = Remote::with(&[], |session| session.exchange = slow);
+            remote.settled();
+            let edit = remote.line("set", json!({"key": "zoom", "value": 2}));
+            remote.write(&[&edit]);
+            let died = Instant::now();
+            remote.events.send(Event::Fault(Work::Details)).unwrap();
+            remote.quiet();
+            // Still there, unless this test itself was held up for too long.
+            let gone = remote.lines.try_recv() == Err(TryRecvError::Disconnected);
+            assert!(!gone || died.elapsed() >= GRACE, "the edit was cut off");
+            remote
+        };
+        // The edit is finished first, as before any other way of leaving.
+        let hold = HOLD.lock().unwrap();
+        let remote = begin();
+        drop(hold);
+        assert_eq!(remote.code().0, FAULT);
+
+        // A camera which does not finish in time is not waited for.
+        let hold = HOLD.lock().unwrap();
+        let remote = begin();
+        remote.events.send(Event::Overdue).unwrap();
+        assert_eq!(remote.code().0, FAULT);
+        drop(hold);
+    }
+
+    #[test]
+    fn a_restarted_stream_waits_for_the_picture_being_drawn() {
+        let (events, inbox) = unbounded();
+        let (out, lines) = unbounded();
+        let out = move |line: &str| out.send(line.to_owned()).is_ok();
+        // The session as it serves a real camera, except that the video node
+        // cannot be opened: each stream ends at once, and its pictures are
+        // handed over here instead. No camera is looked for or touched.
+        let mut session = Session::new(false, None, events, Box::new(out));
+        session.device.video = "/dev/null/video".into();
+        session.modes = VideoModes::demo("", session.modes.current);
+        let pictures = || -> Vec<String> {
+            let sent = lines.try_iter();
+            sent.filter(|line| line.starts_with('@')).collect()
+        };
+        let answered = |session: &mut Session| {
+            session.handle(inbox.recv_timeout(PATIENCE).expect("the worker answers"));
+            session.settle();
+        };
+
+        session.start();
+        session.handle(Event::Picture("@first".into()));
+        session.settle();
+        assert_eq!(pictures(), ["@first"]);
+
+        // Another resolution restarts the stream while that picture is still
+        // being drawn: the old stream stops, then the new mode is set.
+        session.set_resolution("3840x2160@30");
+        answered(&mut session);
+        answered(&mut session);
+        assert!(session.running() && !session.configuring());
+
+        session.handle(Event::Picture("@early".into()));
+        assert!(pictures().is_empty());
+        session.input(b"ready");
+        session.handle(Event::Picture("@next".into()));
+        assert_eq!(pictures(), ["@next"]);
+
+        session.finish();
+        answered(&mut session);
+        session.shutdown();
+    }
+
     /// A pipe which hands over one piece per read.
     struct Pieces(VecDeque<Vec<u8>>);
 
@@ -1915,6 +2119,7 @@ mod tests {
         let (events, inbox) = unbounded();
         requests(
             Pieces(pieces.iter().map(|piece| piece.to_vec()).collect()),
+            || false,
             &events,
         );
         drop(events);
@@ -1964,5 +2169,40 @@ mod tests {
             read(&[longest.as_bytes(), b"\n"]),
             [longest.as_str(), "closed"]
         );
+    }
+
+    #[test]
+    fn an_empty_pipe_is_waited_for_and_not_taken_for_its_end() {
+        // A pipe which whoever made it left non-blocking at both ends.
+        let mut ends = [0; 2];
+        // SAFETY: pipe2 fills in the two descriptors it has room for.
+        let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        assert_eq!(made, 0);
+        // SAFETY: both descriptors are new and owned by nothing else.
+        let (reader, mut writer) = unsafe {
+            (
+                fs::File::from_raw_fd(ends[0]),
+                fs::File::from_raw_fd(ends[1]),
+            )
+        };
+        let (events, inbox) = unbounded();
+        let (waiting, waited) = unbounded();
+        let fd = reader.as_raw_fd();
+        let reading = thread::spawn(move || {
+            let wait = || waiting.send(()).is_ok() && readable(fd);
+            requests(reader, wait, &events);
+        });
+
+        let waits = || waited.recv_timeout(PATIENCE).is_ok();
+
+        // Nothing has been written yet. That is not the end of the input.
+        assert!(waits() && inbox.try_recv().is_err());
+        writer.write_all(b"one\n").unwrap();
+        let read = inbox.recv_timeout(PATIENCE);
+        assert!(matches!(read, Ok(Event::Input(lines)) if lines == [b"one"]));
+        assert!(waits());
+        drop(writer);
+        assert!(matches!(inbox.recv_timeout(PATIENCE), Ok(Event::Closed)));
+        reading.join().unwrap();
     }
 }
