@@ -1162,12 +1162,25 @@ mod tests {
     // Times the frame path on recorded frames, named like 3840x2160-1.jpg,
     // 1920x1080.nv12 or 1920x1080.yuyv:
     // VENUS_TEST_FRAMES=/some/dir cargo test --release -- --ignored --nocapture times
+    // VENUS_TEST_SIZES=438x246,560x315 names the sizes an interface draws at,
+    // and VENUS_TEST_PICTURES a folder to keep each picture in, for timing
+    // what an interface then does with it.
     #[test]
     #[ignore = "needs recorded frames"]
     fn times_the_frame_path() {
         let Ok(dir) = std::env::var("VENUS_TEST_FRAMES") else {
             return;
         };
+        let sizes =
+            std::env::var("VENUS_TEST_SIZES").unwrap_or("350x197,700x394,768x432,1440x810".into());
+        let wants: Vec<(u32, u32)> = sizes
+            .split(',')
+            .map(|size| {
+                let (width, height) = size.split_once('x').unwrap();
+                (width.parse().unwrap(), height.parse().unwrap())
+            })
+            .collect();
+        let pictures = std::env::var("VENUS_TEST_PICTURES").ok();
         let mut files: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -1202,7 +1215,7 @@ mod tests {
                 best = best.min(started.elapsed());
             }
             println!("{name}: {} bytes copied in {best:?}", data.len());
-            for want in [(350, 197), (700, 394), SIZE, (1440, 810)] {
+            for &want in &wants {
                 let mut bytes = 0;
                 let mut best = Duration::MAX;
                 for _ in 0..5 {
@@ -1212,12 +1225,16 @@ mod tests {
                     }
                     best = best.min(started.elapsed() / 20);
                 }
-                let size =
-                    turbojpeg::read_header(transcoder.frame(&fmt, &data, want).unwrap()).unwrap();
+                let picture = transcoder.frame(&fmt, &data, want).unwrap();
+                let size = turbojpeg::read_header(picture).unwrap();
                 println!(
                     "{name} for {want:?}: {best:?} per frame, {}x{}, {bytes} bytes",
                     size.width, size.height
                 );
+                if let Some(folder) = &pictures {
+                    let kept = format!("{folder}/{:04}x{:04}-{name}.jpg", want.0, want.1);
+                    std::fs::write(kept, picture).unwrap();
+                }
             }
         }
     }
