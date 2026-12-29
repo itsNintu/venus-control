@@ -18,6 +18,13 @@ mod videomodes;
 use std::ffi::OsString;
 
 fn main() {
+    // What the system says of a failure comes in the user's language, as it
+    // did from the Qt app. Numbers stay as the program writes them.
+    // SAFETY: no other thread runs yet, and the name is a terminated string.
+    unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        libc::setlocale(libc::LC_MESSAGES, c"".as_ptr());
+    }
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     // An interface asks for its session with one word and nothing else.
     // Everything besides is the command line `venus` passes on.

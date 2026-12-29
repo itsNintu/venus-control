@@ -639,6 +639,10 @@ mod tests {
         let good = r#"{"version":1,"name":"Desk","settings":{"zoom":{"cur":2,"isAuto":2}}}"#;
         let sorted = r#"{"name":"Desk","settings":{"zoom":{"cur":2,"isAuto":2}},"version":1}"#;
         assert_eq!(loaded(good.as_bytes()), Ok(sorted.into()));
+        // The name field of the earlier app cut a 36th unit off an emoji.
+        let cut = good.replace("Desk", &format!("{}\\ud83d", "n".repeat(35)));
+        let mended = sorted.replace("Desk", &format!("{}\u{fffd}", "n".repeat(35)));
+        assert_eq!(loaded(cut.as_bytes()), Ok(mended));
         assert_eq!(
             loaded(format!("\u{feff}{good}").as_bytes()),
             Ok(sorted.into())

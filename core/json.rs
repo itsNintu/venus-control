@@ -6,7 +6,7 @@
 //! equal and are written the same way.
 
 use serde_json::{Map, Number, Value};
-use std::fmt::Write;
+use std::{borrow::Cow, fmt::Write};
 
 pub type Object = Map<String, Value>;
 
@@ -57,11 +57,50 @@ pub fn normalize(value: Value) -> Value {
     }
 }
 
+// The 16-bit unit a `\u` escape at this place stands for.
+fn unit(text: &[u8], at: usize) -> Option<u16> {
+    let escape = text.get(at..at + 6)?;
+    let digits = std::str::from_utf8(&escape[2..]).ok()?;
+    (escape.starts_with(b"\\u") && digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+        .then(|| u16::from_str_radix(digits, 16).ok())?
+}
+
+// Half of a character pair may be escaped without its other half: a name
+// cut off inside an emoji is saved so. Qt read such a half as it stood. No
+// Rust text can hold one, so each becomes the replacement character here.
+fn mended(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let (mut halves, mut at) = (Vec::new(), 0);
+    while let Some(next) = bytes[at..].iter().position(|&byte| byte == b'\\') {
+        at += next;
+        at += match (unit(bytes, at), unit(bytes, at + 6)) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 12,
+            (Some(0xD800..=0xDFFF), _) => {
+                halves.push(at);
+                6
+            }
+            (Some(_), _) => 6,
+            // Any other escape is two bytes long, which also keeps an
+            // escaped backslash from starting the next one.
+            (None, _) => 2,
+        };
+        at = at.min(bytes.len());
+    }
+    if halves.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut whole = text.to_owned();
+    for at in halves {
+        whole.replace_range(at..at + 6, "\\ufffd");
+    }
+    Cow::Owned(whole)
+}
+
 /// Parse a document. Only an object or an array is a document, and only
 /// valid UTF-8 is text.
 pub fn parse(bytes: &[u8]) -> Option<Value> {
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok()?;
-    let value: Value = serde_json::from_str(text).ok()?;
+    let value: Value = serde_json::from_str(&mended(text)).ok()?;
     (value.is_object() || value.is_array()).then(|| normalize(value))
 }
 
@@ -320,6 +359,38 @@ mod tests {
         assert_eq!(parse(b"\xef\xbb\xbf{\"a\":1}").unwrap(), json!({"a": 1}));
         assert!(parse(b"{\"a\":\"\xff\"}").is_none());
         assert!(parse(b"[\"\xed\xa0\x80\"]").is_none());
+    }
+
+    #[test]
+    fn half_a_character_pair_is_read_as_a_replacement() {
+        let read = |text: &str| parse(text.as_bytes()).map(|doc| doc[0].text().to_owned());
+        // A name of 36 units which ends inside an emoji, as Qt saved it.
+        assert_eq!(read(r#"["Desk\ud83d"]"#).as_deref(), Some("Desk\u{fffd}"));
+        assert_eq!(read(r#"["\uDE00 desk"]"#).as_deref(), Some("\u{fffd} desk"));
+        assert_eq!(read(r#"["\ud83d\ude00"]"#).as_deref(), Some("\u{1f600}"));
+        assert_eq!(read(r#"["\ud83d\u0041"]"#).as_deref(), Some("\u{fffd}A"));
+        assert_eq!(
+            read(r#"["\ud83d\ud83d\ude00\ude00"]"#).as_deref(),
+            Some("\u{fffd}\u{1f600}\u{fffd}")
+        );
+        assert_eq!(
+            read(r#"["\ud83d\\ude00"]"#).as_deref(),
+            Some("\u{fffd}\\ude00")
+        );
+        // A backslash which is itself escaped starts no escape.
+        assert_eq!(read(r#"["\\ud83d"]"#).as_deref(), Some("\\ud83d"));
+        assert_eq!(read(r#"["\\\ud83d"]"#).as_deref(), Some("\\\u{fffd}"));
+        // It is the same for a key, and a pair is one character.
+        assert_eq!(
+            parse(br#"{"\ud83d": "\ud83d\ude00"}"#).unwrap(),
+            json!({"\u{fffd}": "\u{1f600}"})
+        );
+        // What was no escape before is none now.
+        assert_eq!(read(r#"["\ud83"]"#), None);
+        assert_eq!(read(r#"["\ud83g"]"#), None);
+        assert_eq!(read(r#"["\u+d83"]"#), None);
+        assert_eq!(read(r#"["\"#), None);
+        assert_eq!(read(r#"["\ud83d"#), None);
     }
 
     #[test]

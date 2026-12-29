@@ -130,6 +130,8 @@ add_test(NAME cli_unsupported_mode COMMAND venus set resolution 3840x2160@60 --d
 set_tests_properties(cli_unsupported_mode PROPERTIES WILL_FAIL TRUE)
 add_test(NAME cli_quick COMMAND venus status --quick --json --demo)
 set_tests_properties(cli_quick PROPERTIES PASS_REGULAR_EXPRESSION "videoModes" FAIL_REGULAR_EXPRESSION "sharpness")
+add_test(NAME cli_language COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/system-language.sh ${CMAKE_BINARY_DIR}/venusctl)
+set_tests_properties(cli_language PROPERTIES SKIP_RETURN_CODE 77)
 if(VENUS_OMARCHY_BAR)
   add_test(NAME bar_install COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/bar-install.sh
            ${CMAKE_BINARY_DIR}/venusctl "${venus_widget}")

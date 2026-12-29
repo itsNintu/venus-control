@@ -39,10 +39,10 @@ build/venus --demo
 
 ## The session
 
-`venusctl watch` serves one interface over its standard streams and `venusctl demo` does the same with a simulated camera. A request is one JSON object per line with an increasing `seq` and an `op`. The `Request` enum in `core/session.rs` defines the fields. The reply is the whole state whenever it changes, `@` and a base64 JPEG for each preview picture, or `{"event":"unplugged"}`. Send `ready` after drawing a picture and `close` to finish. Anything malformed ends the session with status 2.
+`venusctl watch` serves one interface over its standard streams and `venusctl demo` does the same with a simulated camera. A request is one JSON object per line with an increasing `seq` and an `op`. The `Request` enum in `core/session.rs` defines the fields. The reply is the whole state whenever it changes, `@` and a base64 JPEG for each preview picture, or `{"event":"unplugged"}`. Send `ready` after drawing a picture and `close` to finish. Anything malformed ends the session with status 2. An edit that arrives before the camera has been read is passed over, so wait for the first state, as `src/ui/Client.qml` does.
 
 ```sh
-printf '%s\n' '{"seq":1,"op":"set","key":"zoom","value":2}' close | build/venusctl demo
+{ sleep 1; echo '{"seq":1,"op":"set","key":"zoom","value":2}'; sleep 1; echo close; } | build/venusctl demo
 ```
 
 Camera names, errors and labels may contain markup characters, so always render them with plain-text controls.
