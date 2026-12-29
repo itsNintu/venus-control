@@ -478,8 +478,13 @@ fn select(call: Ioctl, mode: VideoMode) -> (Change, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Q;
     use libc::c_void;
-    use std::cell::{Cell, RefCell};
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+        os::unix::fs::symlink,
+    };
 
     fn mode(width: u32, height: u32, format: u32, denominator: u32) -> VideoMode {
         VideoMode {
@@ -495,6 +500,158 @@ mod tests {
         // SAFETY: the address is this thread's own error number.
         unsafe { *libc::__errno_location() = code };
         -1
+    }
+
+    #[test]
+    fn rates_print_with_six_digits() {
+        // What `QString::number(rate, 'g', 6)` printed for each of these.
+        for (rate, text) in [
+            (30.0, "30"),
+            (29.97, "29.97"),
+            (7.5, "7.5"),
+            (60000.0 / 1001.0, "59.9401"),
+            (24000.0 / 1001.0, "23.976"),
+            (1.0 / 3.0, "0.333333"),
+            (2.0 / 3.0, "0.666667"),
+            (0.1 + 0.2, "0.3"),
+            (9.9999995, "10"),
+            (99999.95, "99999.9"),
+            (999999.4, "999999"),
+            (999999.5, "1e+06"),
+            (1e6, "1e+06"),
+            (1234567.0, "1.23457e+06"),
+            (4294967295.0, "4.29497e+09"),
+            (1e21, "1e+21"),
+            (0.0001, "0.0001"),
+            (0.000099999995, "0.0001"),
+            (0.00001, "1e-05"),
+            (0.000123456789, "0.000123457"),
+            (1.0 / 4294967295.0, "2.32831e-10"),
+            (0.0, "0"),
+            // An exact half goes up, where C's `%g` would go to the even digit.
+            (0.5, "0.5"),
+            (2.5, "2.5"),
+            (100000.5, "100001"),
+            (123456.5, "123457"),
+            (12345.25, "12345.3"),
+            (100.0625, "100.063"),
+            (1234565.0, "1.23457e+06"),
+        ] {
+            assert_eq!(general(rate), text, "{rate:e}");
+        }
+    }
+
+    #[test]
+    fn modes_are_named_by_size_and_rate() {
+        let timed = |width, height, numerator, denominator| VideoMode {
+            width,
+            height,
+            format: v4l2::YUYV,
+            numerator,
+            denominator,
+        };
+        for (mode, id) in [
+            (timed(1280, 720, 1001, 30000), "1280x720@29.97"),
+            (timed(640, 480, 1001, 24000), "640x480@23.976"),
+            (timed(1920, 1080, 100, 2997), "1920x1080@29.97"),
+            (timed(1920, 1080, 333333, 10000000), "1920x1080@30"),
+            (timed(640, 480, 2, 15), "640x480@7.5"),
+            (timed(640, 360, 3, 1), "640x360@0.333333"),
+            (timed(640, 360, 100000, 1), "640x360@1e-05"),
+            (timed(640, 360, 1, 1234567), "640x360@1.23457e+06"),
+            (timed(0, 1080, 1, 30), ""),
+            (timed(1920, 0, 1, 30), ""),
+            (timed(1920, 1080, 0, 30), ""),
+            (timed(1920, 1080, 1, 0), ""),
+        ] {
+            assert_eq!(mode.id(), id);
+        }
+        assert_eq!(timed(1920, 1080, 0, 30).fps(), 0.0);
+        assert_eq!(
+            json::compact(&timed(1280, 720, 1001, 30000).json()),
+            r#"{"format":"YUYV","fps":29.97002997002997,"height":720,"id":"1280x720@29.97","width":1280}"#
+        );
+        // A format is four bytes, whatever they are, and a size is signed in JSON.
+        let odd = VideoMode {
+            format: 0xe9c3_207e,
+            ..mode(1920, 1080, 0, 30)
+        };
+        assert_eq!(
+            json::compact(&odd.json()),
+            r#"{"format":"~ Ãé","fps":30,"height":1080,"id":"1920x1080@30","width":1920}"#
+        );
+        let huge = VideoMode {
+            width: u32::MAX,
+            height: u32::MAX,
+            format: v4l2::NV12,
+            numerator: u32::MAX,
+            denominator: u32::MAX,
+        };
+        assert_eq!(
+            json::compact(&huge.json()),
+            r#"{"format":"NV12","fps":1,"height":-1,"id":"4294967295x4294967295@1","width":-1}"#
+        );
+    }
+
+    #[test]
+    fn demo_modes() {
+        // What the bar's model was given in the original tests.
+        let sample = VideoModes::demo("", VideoMode::default());
+        assert_eq!(sample.json()["modes"].items().len(), 3);
+        assert_eq!(sample.json()["current"]["id"].text(), "1920x1080@30");
+        assert_eq!(
+            json::compact(&sample.json()),
+            concat!(
+                r#"{"current":{"format":"MJPG","fps":30,"height":1080,"id":"1920x1080@30","width":1920},"error":"","modes":["#,
+                r#"{"format":"MJPG","formats":["MJPG","NV12","YUYV"],"fps":30,"height":1080,"id":"1920x1080@30","width":1920},"#,
+                r#"{"format":"NV12","formats":["NV12","YUYV"],"fps":60,"height":1080,"id":"1920x1080@60","width":1920},"#,
+                r#"{"format":"MJPG","formats":["MJPG","NV12"],"fps":30,"height":2160,"id":"3840x2160@30","width":3840}]}"#
+            )
+        );
+        let other = VideoModes::demo("NV12", sample.current);
+        assert_eq!(other.current, mode(1920, 1080, v4l2::NV12, 30));
+        assert!(other.error.is_empty());
+        // Four UTF-16 units make a request a format, as the original counted them.
+        let refused = |requested| VideoModes::demo(requested, other.current).error;
+        assert_eq!(
+            refused("\u{1f3a5}\u{1f3a5}"),
+            "This format is unavailable at the current resolution and frame rate."
+        );
+        assert_eq!(
+            refused("\u{1f3a5}\u{1f3a5}\u{1f3a5}\u{1f3a5}"),
+            "Unsupported resolution or frame rate."
+        );
+        let kept = VideoModes::demo("3840x2160@60", other.current);
+        assert_eq!(kept.current, other.current);
+        assert_eq!(kept.error, "Unsupported resolution or frame rate.");
+    }
+
+    #[test]
+    fn a_node_which_cannot_be_opened() {
+        let folder = std::env::temp_dir().join(format!("venusctl-modes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let camera = |name: &str| Device {
+            video: folder.join(name).to_string_lossy().into_owned(),
+            ..Device::default()
+        };
+        assert_eq!(
+            VideoModes::run(&camera("missing"), "").error,
+            "Cannot open video device (No such file or directory)"
+        );
+        // Never through a link, whatever it leads to.
+        fs::write(folder.join("file"), "").unwrap();
+        symlink(folder.join("file"), folder.join("link")).unwrap();
+        for requested in ["", "1920x1080@30"] {
+            let result = VideoModes::run(&camera("link"), requested);
+            assert_eq!(
+                result.error,
+                "Cannot open video device (Too many levels of symbolic links)"
+            );
+            assert!(!result.busy && result.choices.is_empty());
+            assert_eq!(json::compact(&result.json()["current"]), "{}");
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

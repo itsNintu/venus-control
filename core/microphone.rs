@@ -306,7 +306,11 @@ pub fn demo(previous: &Value, key: &str, value: i32) -> Value {
 mod tests {
     use super::*;
     use libc::c_void;
-    use std::cell::{Cell, RefCell};
+    use std::{
+        cell::{Cell, RefCell},
+        mem::offset_of,
+        os::unix::fs::symlink,
+    };
 
     #[test]
     fn camera_mixer() {
@@ -378,5 +382,146 @@ mod tests {
         ignore_write.set(true);
         assert!(transact(&mut mixer, "mute", 0).has("error"));
         assert_eq!(actual[1].get(), 0);
+    }
+
+    #[test]
+    fn requests_match_the_kernel() {
+        // What <sound/asound.h> says on 64-bit Linux.
+        assert_eq!(
+            [ELEM_INFO, ELEM_READ, ELEM_WRITE],
+            [0xc110_5511, 0xc4c8_5512, 0xc4c8_5513]
+        );
+        assert_eq!([IFACE_MIXER, TYPE_BOOLEAN, TYPE_INTEGER], [2, 1, 2]);
+        assert_eq!([ACCESS_READ, ACCESS_WRITE, ACCESS_INACTIVE], [1, 2, 256]);
+        assert_eq!(
+            [offset_of!(ElemId, name), offset_of!(ElemId, index)],
+            [16, 60]
+        );
+        assert_eq!(
+            [
+                offset_of!(ElemInfo, kind),
+                offset_of!(ElemInfo, access),
+                offset_of!(ElemInfo, count),
+                offset_of!(ElemInfo, owner),
+                offset_of!(ElemInfo, min),
+                offset_of!(ElemInfo, max),
+                offset_of!(ElemInfo, step),
+            ],
+            [64, 68, 72, 76, 80, 88, 96]
+        );
+        assert_eq!(
+            [
+                offset_of!(ElemValue, value),
+                offset_of!(ElemValue, reserved)
+            ],
+            [72, 1096]
+        );
+    }
+
+    #[test]
+    fn the_sound_card_beside_the_camera() {
+        let root = std::env::temp_dir().join(format!("venusctl-microphone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folder = |path: &str| fs::create_dir_all(root.join(path)).unwrap();
+        let file = |path: &str, content: &[u8]| fs::write(root.join(path), content).unwrap();
+        let link = |to: &str, path: &str| symlink(root.join(to), root.join(path)).unwrap();
+        // The camera of the original's discovery test, which went on to ask
+        // for its microphone.
+        let hid = "usb/4-1/4-1:1.4/0003:3547:0501.0001";
+        folder(hid);
+        folder("usb/4-1/4-1:1.0");
+        folder("video4linux/video17");
+        folder("hidraw/hidraw6");
+        file("usb/4-1/idVendor", b"3547");
+        file("usb/4-1/idProduct", b"0501");
+        file("usb/4-1/serial", b"example");
+        file("usb/4-1/4-1:1.0/interface", b"VenusLiv Air-CAM_example");
+        file("usb/4-1/4-1:1.4/bInterfaceNumber", b"04");
+        file(
+            &format!("{hid}/report_descriptor"),
+            &[0x06, 0x02, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x05],
+        );
+        file("video4linux/video17/index", b"0");
+        link("usb/4-1/4-1:1.0", "video4linux/video17/device");
+        link(hid, "hidraw/hidraw6/device");
+        let devices = Device::discover(&root);
+        assert_eq!(devices.len(), 1);
+        let camera = &devices[0];
+        assert_eq!(camera.video, "/dev/video17");
+        let card = |name: &str, device: &str| {
+            folder(&format!("sound/{name}"));
+            link(device, &format!("sound/{name}/device"));
+        };
+        folder("usb/4-10/4-10:1.2");
+        card("card0", "usb/4-10/4-10:1.2");
+        assert!(node(camera, &root).is_empty());
+        folder("usb/4-1/4-1:1.2");
+        card("card14", "usb/4-1/4-1:1.2");
+        assert_eq!(node(camera, &root), "/dev/snd/controlC14");
+        card("card2", "usb/4-1/4-1:1.2");
+        assert!(node(camera, &root).is_empty());
+
+        // The answers of the original in a few more places. A card is named
+        // in any case and numbered as `toInt` reads it, and a link which
+        // leads nowhere belongs to no device.
+        fs::remove_dir_all(root.join("sound/card2")).unwrap();
+        fs::remove_dir_all(root.join("sound/card14")).unwrap();
+        assert!(node(camera, &root).is_empty());
+        card("CARD007", "usb/4-1/4-1:1.2");
+        card("card1x", "usb/4-1/4-1:1.2");
+        card("card8", "usb/4-1/gone");
+        file("sound/card9", b"");
+        assert_eq!(node(camera, &root), "/dev/snd/controlC7");
+        card("card3 ", "usb/4-1/4-1:1.2");
+        assert!(node(camera, &root).is_empty());
+        fs::remove_dir_all(root.join("sound/card3 ")).unwrap();
+        fs::remove_file(root.join("video4linux/video17/device")).unwrap();
+        link("video4linux/video17/device", "video4linux/video17/device");
+        assert!(node(camera, &root).is_empty());
+        assert!(node(&Device::default(), &root).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn simulated_mixer() {
+        for (key, value) in [("level", 0), ("level", 100), ("mute", 0), ("mute", 1)] {
+            assert!(accepts(key, value), "{key} {value}");
+        }
+        for (key, value) in [
+            ("level", -1),
+            ("level", 101),
+            ("mute", 2),
+            ("mute", -1),
+            ("", 0),
+            ("Level", 50),
+            ("levels", 5),
+        ] {
+            assert!(!accepts(key, value), "{key} {value}");
+        }
+        let first = demo(&json!({}), "", -1);
+        assert_eq!(
+            json::compact(&first),
+            r#"{"level":75,"levelWritable":true,"mute":false,"muteWritable":true}"#
+        );
+        let lower = demo(&demo(&first, "mute", 1), "level", 20);
+        assert_eq!(
+            json::compact(&lower),
+            r#"{"level":20,"levelWritable":true,"mute":true,"muteWritable":true}"#
+        );
+        for (key, value) in [("level", 101), ("mute", 2), ("gain", 5)] {
+            assert_eq!(demo(&lower, key, value), lower);
+        }
+        assert_eq!(
+            json::compact(&demo(&json!({"error": "x"}), "mute", 0)),
+            r#"{"error":"x","mute":false}"#
+        );
+    }
+
+    #[test]
+    fn no_camera_no_microphone() {
+        assert_eq!(
+            run(&Device::default(), "", -1),
+            json!({"error": "Camera microphone unavailable."})
+        );
     }
 }
