@@ -3,17 +3,19 @@
 //! commands. A package build never writes to anyone's home: each user is
 //! registered the first time the app opens in Omarchy.
 
-use crate::json::{self, Q};
+use crate::{
+    files::{self, clean},
+    json::{self, Q},
+};
 use serde_json::{Value, json};
 use std::{
     env,
-    ffi::{CStr, CString},
+    ffi::CStr,
     fs::{self, File, OpenOptions, TryLockError},
-    hash::{BuildHasher, RandomState},
     io::{self, ErrorKind, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+        unix::fs::{MetadataExt, OpenOptionsExt, symlink},
     },
     path::Path,
     process::{Child, Command, Stdio},
@@ -25,83 +27,6 @@ const ID: &str = "venus.control";
 const PATIENCE: Duration = Duration::from_secs(12);
 const REAPING: Duration = Duration::from_secs(30);
 const STALE: i64 = 30_000;
-
-/// "." and ".." resolved as text and repeated slashes merged, the way Qt
-/// cleans a path: a ".." which cannot go up stays, also at the root.
-pub fn clean(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let end = bytes.len();
-    let root = usize::from(bytes.first() == Some(&b'/'));
-    let at = |index: usize| bytes.get(index).copied();
-    let dots = |index: usize| match (at(index), at(index + 1), at(index + 2)) {
-        (Some(b'.'), None | Some(b'/'), _) => 1,
-        (Some(b'.'), Some(b'.'), None | Some(b'/')) => 2,
-        _ => 0,
-    };
-    let mut start = root;
-    let mut slash = true;
-    while start < end && dots(start) * usize::from(slash) == 0 {
-        if slash && bytes[start] == b'/' && start > 0 {
-            start -= 1;
-            break;
-        }
-        slash = bytes[start] == b'/';
-        start += 1;
-    }
-    let mut out = bytes[..start].to_vec();
-    let (mut from, mut floor) = (start, root);
-    while from < end {
-        if bytes[from] == b'/' {
-            out.push(b'/');
-            while at(from) == Some(b'/') {
-                from += 1;
-            }
-        }
-        let kind = dots(from);
-        if kind == 0 {
-            while from < end && bytes[from] != b'/' {
-                out.push(bytes[from]);
-                from += 1;
-            }
-            continue;
-        }
-        if kind == 2 && out.len() == floor {
-            out.extend_from_slice(b"..");
-            from += 2;
-            if from < end {
-                out.push(b'/');
-                from += 1;
-            }
-            floor = out.len();
-            continue;
-        }
-        if kind == 2 {
-            out.pop();
-            while out.len() > floor && out.last() != Some(&b'/') {
-                out.pop();
-            }
-        }
-        from += kind;
-        if from < end && out.len() > floor && out.last() == Some(&b'/') {
-            out.pop();
-        }
-        if out.len() == floor {
-            if at(from) == Some(b'/') {
-                from += 1;
-            }
-            while root == 0 && at(from) == Some(b'/') {
-                from += 1;
-            }
-        }
-    }
-    if out.len() > 1 && out.last() == Some(&b'/') {
-        out.pop();
-    }
-    if out.is_empty() && !path.is_empty() {
-        out.push(b'.');
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 fn absolute(path: &str) -> String {
     let here = env::current_dir().unwrap_or_default();
@@ -127,20 +52,6 @@ fn name(path: &str) -> &str {
 
 fn variable(name: &str) -> Option<String> {
     env::var_os(name).map(|value| value.to_string_lossy().into_owned())
-}
-
-fn allowed(path: &str, how: libc::c_int) -> bool {
-    // SAFETY: the path is a valid C string for the length of the call.
-    CString::new(path).is_ok_and(|path| unsafe { libc::access(path.as_ptr(), how) } == 0)
-}
-
-// The system's own words for a failure, without the number Rust appends.
-fn reason(error: &io::Error) -> String {
-    let text = error.to_string();
-    let words = text
-        .rsplit_once(" (os error ")
-        .map_or(text.as_str(), |(words, _)| words);
-    words.to_owned()
 }
 
 // Where a symbolic link leads as an absolute path, whether or not anything
@@ -439,7 +350,7 @@ impl Owner {
         let file = target(&app).unwrap_or_else(|| app.into_owned());
         match program(self.pid) {
             Some(running) => running != name(&file),
-            None => allowed("/proc/version", libc::F_OK),
+            None => files::may(Path::new("/proc/version"), libc::F_OK),
         }
     }
 }
@@ -587,79 +498,6 @@ fn release(file: File, path: &str) -> bool {
     removed.is_ok() || matches!(code(&removed), Some(libc::ENOENT | libc::ENOTDIR))
 }
 
-// Replaces a file in one step, as Qt's QSaveFile does: through a link the
-// file it leads to, keeping the permissions of what was there.
-fn save(path: &str, value: &[u8]) -> Result<(), String> {
-    let prior = fs::metadata(path).ok();
-    if prior.is_some() && !allowed(path, libc::W_OK) {
-        return Err(format!("Existing file {path} is not writable"));
-    }
-    if prior.as_ref().is_some_and(fs::Metadata::is_dir) {
-        return Err("Filename refers to a directory".into());
-    }
-    let (mut place, mut hops) = (path.to_owned(), 128);
-    while hops > 0
-        && let Some(next) = target(&place)
-    {
-        (place, hops) = (next, hops - 1);
-    }
-    if fs::metadata(&place).is_ok_and(|entry| !entry.is_file()) {
-        return Err(format!(
-            "QSaveFile cannot open '{path}' without direct write fallback enabled: target exists and is not a regular file."
-        ));
-    }
-    // Links which never end are replaced themselves.
-    if hops == 0 {
-        place = path.to_owned();
-    }
-    // Whoever may use the file now may use its replacement.
-    let mode = prior.map(|entry| {
-        [
-            (libc::R_OK, 0o400),
-            (libc::W_OK, 0o200),
-            (libc::X_OK, 0o100),
-        ]
-        .iter()
-        .filter(|(how, _)| allowed(path, *how))
-        .fold(entry.mode() & 0o777, |mode, (_, bit)| mode | bit)
-    });
-    let mut attempts = 0;
-    let (mut file, draft) = loop {
-        let letters: String = (0..6)
-            .scan(RandomState::new().hash_one(attempts), |seed, _| {
-                let letter =
-                    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"[(*seed % 52) as usize];
-                *seed /= 52;
-                Some(char::from(letter))
-            })
-            .collect();
-        let draft = format!("{place}.{letters}");
-        let opened = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(if mode.is_some() { 0o600 } else { 0o666 })
-            .open(&draft);
-        attempts += 1;
-        match opened {
-            Ok(file) => break (file, draft),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists && attempts < 16 => {}
-            Err(error) => return Err(reason(&error)),
-        }
-    };
-    if let Some(mode) = mode {
-        // Qt forgets a refusal here once the file is written.
-        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
-    }
-    let written = file.write_all(value).and_then(|()| {
-        let _ = file.sync_data();
-        fs::rename(&draft, &place)
-    });
-    written.map_err(|error| {
-        let _ = fs::remove_file(&draft);
-        reason(&error)
-    })
-}
-
 struct Bar {
     source: String,
     marker: String,
@@ -720,7 +558,8 @@ impl Bar {
                 if !file.starts_with('/') {
                     file = format!("{}/{file}", here.to_string_lossy());
                 }
-                (Path::new(&file).is_file() && allowed(&file, libc::X_OK)).then(|| clean(&file))
+                (Path::new(&file).is_file() && files::may(Path::new(&file), libc::X_OK))
+                    .then(|| clean(&file))
             })
     }
 
@@ -859,7 +698,9 @@ impl Bar {
         if value.is_empty() {
             return "Could not read the widget entry point.".into();
         }
-        save(&self.marker, &value).err().unwrap_or_default()
+        files::replace(Path::new(&self.marker), &value)
+            .err()
+            .unwrap_or_default()
     }
 }
 
@@ -911,7 +752,10 @@ pub fn run(action: &str, json: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicU32, Ordering},
+    };
 
     const ENTRY: &str = "widget-0123456789abcdef/Panel.qml";
     const LIST: &str = "omarchy plugin list --json";
@@ -985,10 +829,6 @@ esac
         unsafe { libc::geteuid() == 0 }
     }
 
-    fn mode(path: &str) -> u32 {
-        fs::metadata(path).unwrap().mode() & 0o777
-    }
-
     fn permit(path: &str, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
@@ -1057,35 +897,7 @@ esac
     }
 
     #[test]
-    fn paths_are_cleaned_the_way_qt_cleans_them() {
-        for (path, cleaned) in [
-            ("", ""),
-            (".", "."),
-            ("./", "."),
-            ("/", "/"),
-            ("//", "/"),
-            ("a//b/", "a/b"),
-            ("/a/./", "/a"),
-            ("/a/b/../c", "/a/c"),
-            ("a/..", "."),
-            ("..", ".."),
-            ("../a/..", ".."),
-            ("a/../..", ".."),
-            ("/..", "/.."),
-            ("/a/../../b", "/../b"),
-            ("/.//a", "//a"),
-            ("/..a/.b/...", "/..a/.b/..."),
-            (
-                "//../share/venus/venus.control",
-                "/../share/venus/venus.control",
-            ),
-            (
-                "/home with spaces/.local/bin/../share/venus/venus.control",
-                "/home with spaces/.local/share/venus/venus.control",
-            ),
-        ] {
-            assert_eq!(clean(path), cleaned, "{path}");
-        }
+    fn paths_are_taken_apart_by_their_slashes() {
         assert_eq!(folder("/usr/bin/venusctl"), "/usr/bin");
         assert_eq!(folder("/venusctl"), "/");
         assert_eq!(folder("venusctl"), ".");
@@ -1446,57 +1258,6 @@ esac
         let pid: libc::pid_t = fs::read_to_string(&note).unwrap().trim().parse().unwrap();
         // SAFETY: signal 0 only asks whether the process exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    }
-
-    #[test]
-    fn files_are_replaced_the_way_qt_replaces_them() {
-        let folder = Scratch::new();
-        let file = folder.path("marker");
-        let alias = folder.path("alias");
-        save(&file, b"one\n").unwrap();
-        assert_eq!(fs::read(&file).unwrap(), b"one\n");
-        permit(&file, 0o640);
-        save(&file, b"two\n").unwrap();
-        assert_eq!(
-            (fs::read(&file).unwrap(), mode(&file)),
-            (b"two\n".to_vec(), 0o640)
-        );
-        // Through a link, also one which leads nowhere yet.
-        symlink("marker", &alias).unwrap();
-        save(&alias, b"three\n").unwrap();
-        assert!(linked(&alias) && !linked(&file));
-        assert_eq!(
-            (fs::read(&file).unwrap(), mode(&file)),
-            (b"three\n".to_vec(), 0o640)
-        );
-        fs::remove_file(&file).unwrap();
-        save(&alias, b"four\n").unwrap();
-        assert_eq!(fs::read(&file).unwrap(), b"four\n");
-        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
-
-        let refused = |path: &str| save(path, b"five\n").unwrap_err();
-        assert_eq!(refused(&folder.0), "Filename refers to a directory");
-        assert_eq!(
-            refused(&folder.path("no/marker")),
-            "No such file or directory"
-        );
-        fs::remove_file(&alias).unwrap();
-        symlink("/dev/null", &alias).unwrap();
-        assert_eq!(
-            refused(&alias),
-            format!(
-                "QSaveFile cannot open '{alias}' without direct write fallback enabled: target exists and is not a regular file."
-            )
-        );
-        permit(&file, 0o440);
-        if !superuser() {
-            assert_eq!(
-                refused(&file),
-                format!("Existing file {file} is not writable")
-            );
-        }
-        assert_eq!(fs::read(&file).unwrap(), b"four\n");
-        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
     }
 
     #[test]

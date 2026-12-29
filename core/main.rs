@@ -3,6 +3,7 @@ mod camera;
 mod cli;
 mod controls;
 mod device;
+mod files;
 mod firmware;
 mod hid;
 mod i18n;

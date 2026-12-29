@@ -8,9 +8,9 @@
 //! here calls `i18n::follow`.
 
 use crate::{
-    bar::{self, clean},
-    camera, controls,
+    bar, camera, controls,
     device::{self, Device},
+    files::{self, clean},
     firmware,
     json::{self, Q},
     microphone, presets,
@@ -258,7 +258,7 @@ fn skill(home: &str, json: bool, out: &mut String) -> Result<i32, Failure> {
          Read `venus status --json` first. Use only requested controls. Preserve user presets.\n\n\
          ```\n{USAGE}```\n"
     );
-    presets::replace(Path::new(&file), guide.as_bytes())?;
+    files::replace(Path::new(&file), guide.as_bytes())?;
     let done = if json { "{\"installed\":true}" } else { &file };
     let _ = writeln!(out, "{done}");
     Ok(0)
