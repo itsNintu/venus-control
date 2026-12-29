@@ -630,6 +630,13 @@ impl Bar {
             return String::new();
         }
         if !managed && occupied {
+            // Omarchy's plugin list also offers this panel. Whoever takes that
+            // one out again is not to find another in its place.
+            if automatic && Path::new(&format!("{link}/manifest.json")).exists() {
+                return files::replace(Path::new(&self.marker), b"elsewhere\n")
+                    .err()
+                    .unwrap_or_default();
+            }
             return format!("An unrelated plugin already occupies {link}");
         }
 
@@ -975,7 +982,13 @@ esac
             &current
         ));
         assert!(outdated(&current, b""));
-        for recorded in [&b""[..], b"removed\n", b"installed", b" installed\n"] {
+        for recorded in [
+            &b""[..],
+            b"removed\n",
+            b"elsewhere\n",
+            b"installed",
+            b" installed\n",
+        ] {
             assert!(!outdated(recorded, &current), "{recorded:?}");
         }
     }
@@ -1349,6 +1362,27 @@ esac
         for action in ["install", "remove", "setup"] {
             assert_eq!(bar.configure(action), occupied);
         }
+        // The panel as Omarchy's plugin list installs it. The app leaves the
+        // bar to that one, and does not bring its own once it is removed.
+        fs::remove_file(&bar.link).unwrap();
+        fs::create_dir_all(&bar.link).unwrap();
+        fs::write(format!("{}/manifest.json", bar.link), "{}").unwrap();
+        for action in ["install", "remove"] {
+            assert_eq!(bar.configure(action), occupied);
+            assert!(!Path::new(&bar.marker).exists());
+        }
+        assert_eq!(bar.configure("setup"), "");
+        assert_eq!(desk.marker(), "elsewhere\n");
+        assert!(Path::new(&format!("{}/manifest.json", bar.link)).exists());
+        fs::remove_dir_all(&bar.link).unwrap();
+        assert_eq!(bar.configure("setup"), "");
+        assert!(!linked(&bar.link) && desk.log().is_empty());
+        // Asked for by name, it does.
+        assert_eq!(bar.configure("install"), "");
+        assert!(bar.managed() && desk.enabled());
+        assert_eq!(bar.configure("remove"), "");
+        desk.log();
+        symlink(desk.folder.path("missing"), &bar.link).unwrap();
         // Once this app has been here, opening it says nothing about that.
         fs::write(&bar.marker, format!("installed\n{ENTRY}\n")).unwrap();
         assert_eq!(bar.configure("setup"), "");

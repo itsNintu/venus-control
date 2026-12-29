@@ -38,10 +38,10 @@ On Arch, install the build dependencies. If you already manage Rust with rustup 
 sudo pacman -S --needed git base-devel cmake rust curl libjpeg-turbo dbus qt6-base qt6-declarative qt6-svg qt6-wayland
 ```
 
-Build and test the current source as your normal user. The test suite runs offscreen against simulated devices. To reproduce the packaged release, add `--branch v2.0.1` to the clone command.
+Build and test the release as your normal user. The test suite runs offscreen against simulated devices. For the latest development source, leave out `--branch v2.0.1`.
 
 ```sh
-git clone https://github.com/itsNintu/venus-control.git
+git clone --branch v2.0.1 https://github.com/itsNintu/venus-control.git
 cd venus-control
 bin/test
 cmake --install build --prefix "$HOME/.local"
@@ -79,7 +79,7 @@ Click the webcam icon near the speaker with either mouse button. The full panel 
 
 Each opening runs one private `venusctl` process, the same camera core the desktop window uses. It reads settings, starts video only on request and exits after closing, finishing any pending change. Preview frames go through a private pipe to the dropdown, already scaled to the size it shows. There is no idle camera service.
 
-The standard user install above adds the native `venus.control` widget on a running Omarchy desktop. For a system package, open Venus Control once after installing or upgrading. Staged builds, demo mode and other desktops leave the bar alone. An update gives changed QML files a fresh path and asks the shell to rescan once. It preserves a widget you have moved, disabled or removed.
+The standard user install above adds the native `venus.control` widget on a running Omarchy desktop. For a system package, open Venus Control once after installing or upgrading. Staged builds, demo mode and other desktops leave the bar alone. An update gives changed QML files a fresh path and asks the shell to rescan once. It preserves a widget you have moved, disabled or removed. If the widget came from [Omarchy’s plugin list](https://github.com/itsNintu/omarchy-venus-control), the app leaves the bar to that copy, also after you remove it.
 
 If the bar still offers **Open Venus Control**, shows separate **Exposure**, **Color** and **Framing** buttons or reports that camera controls are unavailable after upgrading, run `venus bar setup` in your desktop session. The current dropdown shows the image sliders together.
 
