@@ -36,7 +36,9 @@ ApplicationWindow {
     property alias devicePage: controls.devicePage
     property alias grid: controls.grid
     readonly property bool compact: controls.compact
-    onActiveChanged: if (active && !preview.running) preview.refreshModes()
+    // Another program may have changed the capture mode meanwhile. A session
+    // still on its way reads the modes itself.
+    onActiveChanged: if (active && backend.connected && !preview.running) preview.refreshModes()
 
     QtObject {
         id: strings

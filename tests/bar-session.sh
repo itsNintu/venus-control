@@ -30,7 +30,14 @@ ShellRoot {
         id: backend
         demoMode: true
         property int step: 0
-        Component.onCompleted: begin()
+        property double asked: 0
+        // Opened, closed and opened again before the shell has started anything.
+        Component.onCompleted: {
+            asked = Date.now()
+            begin()
+            end()
+            begin()
+        }
         // Act on a state once every binding has followed it.
         onValuesChanged: Qt.callLater(advance)
         function advance() {
@@ -43,6 +50,10 @@ ShellRoot {
                 step = 2
                 console.log("SESSION zoom", controls.zoom.cur, canUndo)
                 send("start")
+            } else if (step === 5 && details.microphone) {
+                step = 6
+                console.log("SESSION details", details.microphone.level, controls.zoom.cur)
+                end()
             }
         }
         onFrame: url => {
@@ -51,8 +62,28 @@ ShellRoot {
             console.log("SESSION picture")
             end()
         }
-        onRunningChanged: if (!running && step === 3) console.log("SESSION closed")
-        onFailedChanged: Qt.callLater(() => { if (failed) console.log("SESSION failed:", error) })
+        onRunningChanged: if (!running) Qt.callLater(next)
+        function next() {
+            if (step === 3) {
+                step = 4
+                console.log("SESSION closed")
+                // Opened and closed again at once, as a second click does.
+                begin()
+                end()
+            } else if (step === 4) {
+                step = 5
+                console.log("SESSION dropped")
+                // What is asked of a session on its way waits for it.
+                begin()
+                readDetails()
+            } else if (step === 6) {
+                step = 7
+                console.log("SESSION done")
+            }
+        }
+        onFailedChanged: Qt.callLater(() => {
+            if (failed) console.log("SESSION failed:", error, Date.now() - asked < 2500 ? "at once" : "late")
+        })
     }
 }
 QML
@@ -74,9 +105,18 @@ expect 'online true 1'
 expect 'zoom 2 true'
 expect 'picture'
 expect 'closed'
+# A core started and stopped in one breath goes too, and the next opening
+# has a camera of its own: no leftover answers for it.
+expect 'dropped'
+expect 'details 75 1'
+expect 'done'
+if grep -q 'SESSION failed' "$root/log"; then
+  cat "$root/log" >&2
+  exit 1
+fi
 # The core has gone with the dropdown: nothing is left running.
 for attempt in {1..50}; do
-  pgrep -f "^$root/bin/venusctl|^venusctl demo" -P "$pid" >/dev/null || break
+  pgrep -P "$pid" >/dev/null || break
   sleep .04
 done
 if pgrep -P "$pid" >/dev/null; then
@@ -85,7 +125,7 @@ if pgrep -P "$pid" >/dev/null; then
 fi
 stop
 
-# Without the core the dropdown says so instead of waiting for good.
+# Without the core the dropdown says so, and does not wait to.
 start "$root/empty"
-expect 'failed: Camera controls unavailable. Press R to retry.'
+expect 'failed: Camera controls unavailable. Press R to retry. at once'
 kill -0 "$pid"

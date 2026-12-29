@@ -17,7 +17,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test)
+# The preview keeps its last picture while the next one loads, which Qt
+# has been able to do since 6.8.
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -39,6 +41,9 @@ add_executable(venus_tests tests/venus_tests.cpp src/resources.qrc)
 target_link_libraries(venus_tests PRIVATE venus_host Qt6::Test)
 add_test(NAME venus_tests COMMAND venus_tests)
 set_tests_properties(venus_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+# The same picture on a display scaled by a fraction, as most laptops are.
+add_test(NAME preview_scale COMMAND venus_tests previewAsksForThePixelsItDraws)
+set_tests_properties(preview_scale PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.25")
 
 # `cmake --install build --prefix ~/.local` puts the app in the launcher
 # before it is packaged; a package installs the same files under /usr.

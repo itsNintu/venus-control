@@ -14,8 +14,9 @@ Image {
     readonly property var videoModes: backend.values.videoModes ?? {current: {}, modes: [], error: ""}
     property string picture: ""
     // The core scales each frame while decoding it, so ask for the pixels
-    // this monitor shows and no more.
-    readonly property real density: Screen.devicePixelRatio
+    // this monitor shows and no more. Only the window knows a fractional
+    // scale: the screen rounds it up.
+    readonly property real density: Window.window?.devicePixelRatio ?? Screen.devicePixelRatio
     function fit() {
         const wide = Math.ceil(width * density), high = Math.ceil(height * density)
         if (wide > 0 && high > 0) backend.send("size", {width: wide, height: high})

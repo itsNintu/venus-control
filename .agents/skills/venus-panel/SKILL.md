@@ -15,16 +15,17 @@ New shared components go in `src/ui/`, which CMake compiles into the app and `bi
 
 - `share/venus.control/UsbPresence.qml` watches udev seat entries for USB character devices and checks sysfs for the Air’s product ID. Keep the shell idle between events. The short settle timer absorbs model rebuilds on unrelated USB changes. Preserve the preview exception and close the session on removal. The core's `unplugged` notice closes the desktop host only after it has seen the camera.
 - `src/ui/CropPad.qml` follows the pointer locally and commits on release. A second drag can start during pending crop readback. Keep the newest position visible, clamp to the crop bounds and let `core/session.rs` coalesce same-control edits. Test quick re-grabs and a return to 1× zoom.
-- Each host opens a private `venusctl watch` process for a session. Match typed operations in `core/session.rs` and `src/ui/Client.qml`. Keep `src/ui/Model.js` validation in sync. Older sequence numbers must never override newer input. Preserve preview frame acknowledgements and release resources on close. `src/ui/Preview.qml` reports the size it draws so the core sends no more pixels than that.
+- Each host opens a private `venusctl watch` process for a session. Match typed operations in `core/session.rs` and `src/ui/Client.qml`. Keep `src/ui/Model.js` validation in sync. Older sequence numbers must never override newer input. Preserve preview frame acknowledgements and release resources on close. `src/ui/Preview.qml` reports the size it draws, at the window's own scale, so the core sends no more pixels than that.
+- A host keeps the client's `running` true from `launch()` until the program has gone, and reports that with `exited()` even when it never started. Quickshell does neither by itself, so `share/venus.control/Session.qml` does. The client holds requests made while a session is starting and writes them after its first state. Test a dropdown opened and closed in one breath, and a retry after the core has died.
 - `bin/stage-panel` hashes the shared tree into the widget URL. If an old dropdown reappears, check the `barWidget` entry in the staged and installed manifests, which `venusctl` the shell resolves, and the plugin link. Rebuild from source before deploying. `venus bar setup` refreshes the installed integration when that change is intended.
 
 ## Verify
 
 ```sh
 bin/build
-QT_QPA_PLATFORM=offscreen build/venus_tests framingWhileCameraIsBusy dropdownAdjustsInPlace dropdownButtonEdges dividerSpacing clientSession
+QT_QPA_PLATFORM=offscreen build/venus_tests framingWhileCameraIsBusy dropdownAdjustsInPlace dropdownButtonEdges dividerSpacing clientSession clientKeepsRequestsForASessionOnItsWay
 cargo test session
-ctest --test-dir build -R 'bar_install|widget_revision|usb_presence' --output-on-failure
+ctest --test-dir build -R 'bar_install|widget_revision|usb_presence|bar_session|preview_scale' --output-on-failure
 ```
 
 On Omarchy with the bar build enabled, inspect the staged widget and synthetic desktop view. Run the plugin preview in an active Hyprland session. If the preview reports a dark display alongside a JSON parse error, check `hyprctl monitors -j` and match `HYPRLAND_INSTANCE_SIGNATURE` to the current Wayland socket in `hyprctl instances -j`. The panel needs a live compositor.

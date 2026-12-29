@@ -9,7 +9,9 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
+#include <QQmlExpression>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -275,6 +277,70 @@ QByteArray firstState(QProcess &core) {
     return {};
 }
 
+// The session client by itself, with a host that starts nothing: it does as
+// the client asks at once and keeps count, and a test says what the program
+// answers and when it has gone.
+class Hosted {
+public:
+    Hosted() : component(&engine) {
+        component.setData(R"qml(
+import QtQuick
+import "ui"
+Item {
+    id: host
+    property var written: []
+    property var pictures: []
+    property int launches: 0
+    property int halts: 0
+    QtObject { id: strings; function t(text) { return text } }
+    Client {
+        id: client
+        objectName: "client"
+        onLaunch: { ++host.launches; running = true }
+        onWrite: line => host.written.push(line)
+        onHalt: ++host.halts
+        onFrame: url => host.pictures.push(url)
+    }
+    function gone() { client.running = false; client.exited() }
+}
+)qml", QUrl("qrc:/Hosted.qml"));
+        root.reset(component.create());
+        if (root)
+            client = root->findChild<QObject *>("client");
+    }
+    QVariant run(const QString &code) {
+        QQmlExpression expression(qmlContext(root.get()), root.get(), code);
+        const QVariant result = plain(expression.evaluate());
+        if (expression.hasError())
+            problems << expression.error().toString();
+        return result;
+    }
+    bool is(const char *property) const { return client->property(property).toBool(); }
+    int launches() const { return root->property("launches").toInt(); }
+    int halts() const { return root->property("halts").toInt(); }
+    QStringList written() const { return plain(root->property("written")).toStringList(); }
+    QStringList pictures() const { return plain(root->property("pictures")).toStringList(); }
+    // What the program writes, as its host hands it on.
+    void says(const QByteArray &line) {
+        QMetaObject::invokeMethod(client, "receive", Q_ARG(QVariant, QString::fromUtf8(line)));
+    }
+    // The state the program sends once it has answered request number `seq`.
+    void answers(QByteArray state, int seq) { says(state.replace("\"seq\":0", "\"seq\":" + QByteArray::number(seq))); }
+    void gone() { run("host.gone()"); }
+    // How long the client waits for a first state, or for a program to close.
+    void patience(int usual, int now) {
+        for (auto *timer : client->findChildren<QObject *>()) {
+            if (timer->property("interval").toInt() == usual)
+                timer->setProperty("interval", now);
+        }
+    }
+    QQmlEngine engine;
+    QQmlComponent component;
+    std::unique_ptr<QObject> root;
+    QObject *client = nullptr;
+    QStringList problems;
+};
+
 } // namespace
 
 class VenusControlTests : public QObject {
@@ -431,6 +497,193 @@ private slots:
         process.closeWriteChannel();
         QVERIFY(process.waitForFinished(4000));
         QCOMPARE(process.exitCode(), 0);
+    }
+
+    // One state of the simulated camera, for a client whose host starts nothing.
+    QByteArray sampleState() {
+        QTemporaryDir home;
+        QProcess core;
+        isolate(core, home.path());
+        core.start(QCoreApplication::applicationDirPath() + "/venusctl", {"demo"});
+        const auto state = firstState(core);
+        core.write("close\n");
+        core.waitForFinished();
+        return state.contains("\"seq\":0") ? state : QByteArray();
+    }
+
+    void clientClosesWhatItOpenedThatInstant() {
+        Hosted host;
+        QVERIFY2(host.client, qPrintable(host.component.errorString()));
+        // Opened and closed before the program has said anything: it is
+        // stopped all the same, and the next opening starts another.
+        host.run("client.begin(); client.end()");
+        QCOMPARE(host.launches(), 1);
+        QCOMPARE(host.halts(), 1);
+        QVERIFY(host.is("closing") && !host.is("requested"));
+        host.gone();
+        QVERIFY(!host.is("closing") && !host.is("running") && !host.is("failed"));
+        host.run("client.begin()");
+        QCOMPARE(host.launches(), 2);
+        const auto state = sampleState();
+        QVERIFY(!state.isEmpty());
+        host.answers(state, 0);
+        QVERIFY(host.is("connected") && host.is("online") && !host.is("busy"));
+        // One that is reading is asked to finish instead.
+        host.run("client.end()");
+        QCOMPARE(host.written(), QStringList{"close"});
+        QCOMPARE(host.halts(), 1);
+        host.gone();
+        QCOMPARE(host.launches(), 2);
+        QVERIFY2(host.problems.isEmpty(), qPrintable(host.problems.join('\n')));
+    }
+
+    void clientKeepsRequestsForASessionOnItsWay() {
+        const auto state = sampleState();
+        QVERIFY(!state.isEmpty());
+        Hosted host;
+        QVERIFY2(host.client, qPrintable(host.component.errorString()));
+        host.run("client.begin()");
+        // Nothing is written to a program that has yet to answer, and nothing
+        // is lost: the same request twice is one request.
+        QCOMPARE(host.run("client.send('modes')").toBool(), false);
+        host.run("client.readDetails(); client.readDetails(); client.send('size', {width: 320, height: 180})");
+        QVERIFY(host.written().isEmpty());
+        host.answers(state, 0);
+        const QStringList held{R"({"seq":1,"op":"modes"})", R"({"seq":2,"op":"details"})",
+                               R"({"seq":3,"op":"size","width":320,"height":180})"};
+        QCOMPARE(host.written(), held);
+        QCOMPARE(host.run("client.send('refresh')").toBool(), true);
+        QCOMPARE(host.written().last(), QString(R"({"seq":4,"op":"refresh"})"));
+        // The state from before those requests does not undo them.
+        host.answers(state, 2);
+        QCOMPARE(host.run("client.values.seq").toInt(), 0);
+        host.answers(state, 4);
+        QCOMPARE(host.run("client.values.seq").toInt(), 4);
+
+        // The program dies, and R on the device page starts another and asks
+        // for what the page shows.
+        host.gone();
+        QVERIFY(host.is("failed") && !host.is("connected"));
+        QCOMPARE(host.run("client.send('start')").toBool(), false);
+        host.run("client.refresh(); client.send('modes'); client.readDetails()");
+        QCOMPARE(host.launches(), 2);
+        QCOMPARE(host.written().size(), 4);
+        host.answers(state, 0);
+        QCOMPARE(host.written().mid(4), held.mid(0, 2));
+
+        // Reopened while the last session is still closing, the next one
+        // takes them. Until then what is on show is not to be changed.
+        host.run("client.end(); client.begin()");
+        QCOMPARE(host.written().last(), QString("close"));
+        QVERIFY(host.is("closing") && host.is("requested") && host.is("busy"));
+        host.run("client.send('start'); client.setValue('zoom', 2)");
+        QCOMPARE(host.written().size(), 7);
+        QVERIFY(host.run("client.pending === null").toBool());
+        host.gone();
+        QTRY_COMPARE(host.launches(), 3);
+        QVERIFY(host.is("busy") && !host.is("connected"));
+        host.answers(state, 0);
+        QCOMPARE(host.written().mid(7), (QStringList{R"({"seq":1,"op":"start"})", R"({"seq":2,"op":"set","key":"zoom","value":2})"}));
+
+        // Closing forgets them, and so does a session that fails.
+        host.run("client.end()");
+        host.gone();
+        const auto before = host.written().size();
+        host.run("client.begin(); client.send('start'); client.end()");
+        host.gone();
+        host.run("client.begin(); client.send('stop')");
+        host.gone();
+        QVERIFY(host.is("failed"));
+        host.run("client.refresh()");
+        host.answers(state, 0);
+        QCOMPARE(host.written().size(), before);
+        // More than anyone asks for by hand is not kept either.
+        host.run("client.end()");
+        host.gone();
+        host.run("client.begin(); for (let i = 0; i < 40; ++i) client.send('size', {width: 200 + i, height: 120})");
+        host.answers(state, 0);
+        QCOMPARE(host.written().size(), before + 1 + 16);
+        QVERIFY2(host.problems.isEmpty(), qPrintable(host.problems.join('\n')));
+    }
+
+    void clientStartsAgainAfterASilentProgram() {
+        const auto state = sampleState();
+        QVERIFY(!state.isEmpty());
+        Hosted host;
+        QVERIFY2(host.client, qPrintable(host.component.errorString()));
+        host.patience(4500, 30);
+        host.run("client.begin(); client.readDetails()");
+        QTRY_VERIFY(host.is("failed"));
+        QCOMPARE(host.halts(), 1);
+        QCOMPARE(host.client->property("error").toString(), QString("Camera controls unavailable. Press R to retry."));
+        // R while it is still on its way out: the next one starts as soon as
+        // it has gone, and what was asked of the silent one is forgotten.
+        host.run("client.refresh(); client.send('modes')");
+        QCOMPARE(host.launches(), 1);
+        QVERIFY(host.is("busy") && !host.is("failed"));
+        host.patience(30, 4500);
+        // Its last words are not this session's.
+        host.answers(state, 0);
+        QVERIFY(!host.is("connected"));
+        host.gone();
+        QTRY_COMPARE(host.launches(), 2);
+        host.answers(state, 0);
+        QCOMPARE(host.written(), QStringList{R"({"seq":1,"op":"modes"})"});
+        QVERIFY(host.is("online") && !host.is("failed"));
+        QVERIFY2(host.problems.isEmpty(), qPrintable(host.problems.join('\n')));
+    }
+
+    void clientSendsOnlyNumbers() {
+        const auto state = sampleState();
+        QVERIFY(!state.isEmpty());
+        Hosted host;
+        QVERIFY2(host.client, qPrintable(host.component.errorString()));
+        host.run("client.begin()");
+        host.answers(state, 0);
+        // The core ends a session over a number that is not one.
+        host.run("client.place('crop', NaN, 0.5); client.place('crop', 0.5, Infinity); client.place('spot', undefined, 0.5)");
+        host.run("client.setValue('zoom', NaN); client.setValue('zoom', '2'); client.setTone(0, 'saturation', NaN)");
+        host.run("client.setMicrophone('level', -Infinity); client.send('size', {width: Infinity, height: 90})");
+        QVERIFY(host.written().isEmpty());
+        QVERIFY(host.run("client.pending === null").toBool());
+        host.run("client.place('crop', 0.5, 0.25)");
+        QCOMPARE(host.written(), QStringList{R"({"seq":1,"op":"place","key":"crop","x":0.5,"y":0.25})"});
+        QVERIFY2(host.problems.isEmpty(), qPrintable(host.problems.join('\n')));
+    }
+
+    void clientShowsOnlyWholePictures() {
+        const auto state = sampleState();
+        QVERIFY(!state.isEmpty());
+        Hosted host;
+        QVERIFY2(host.client, qPrintable(host.component.errorString()));
+        host.run("client.begin()");
+        host.answers(state, 0);
+        // The three ways a JPEG's last marker can end a base64 text.
+        QStringList whole;
+        for (int length = 3; length < 6; ++length) {
+            const auto jpeg = QByteArray::fromHex("ffd8ff") + QByteArray(length, 'x') + QByteArray::fromHex("ffd9");
+            host.says('@' + jpeg.toBase64());
+            whole << "data:image/jpeg;base64," + jpeg.toBase64();
+        }
+        QCOMPARE(host.pictures(), whole);
+        QVERIFY(host.written().isEmpty());
+        // One cut short, or anything else, is never handed to an Image: the
+        // program is told to send the next.
+        const auto jpeg = QByteArray::fromHex("ffd8ff") + QByteArray(40, 'x') + QByteArray::fromHex("ffd9");
+        const QList<QByteArray> broken{'@' + jpeg.left(30).toBase64(), '@' + (jpeg + 'x').toBase64(),
+                                       '@' + jpeg.toBase64().chopped(1), '@' + jpeg.toBase64() + "\"onerror=",
+                                       "@file:///etc/hostname", '@' + jpeg.mid(1).toBase64()};
+        for (const auto &line : broken)
+            host.says(line);
+        QCOMPARE(host.pictures(), whole);
+        QCOMPARE(host.written(), QStringList(broken.size(), "ready"));
+        // A state it cannot read is said once, without what it was.
+        QTest::ignoreMessage(QtWarningMsg, "Venus Control: the camera core sent a state this interface cannot read.");
+        QTest::failOnWarning(QRegularExpression("camera core"));
+        host.says(QByteArray(state).replace("\"online\":true", "\"online\":\"<b>yes</b>\""));
+        host.says("{\"serial\":1}");
+        QVERIFY(host.is("online"));
+        QVERIFY2(host.problems.isEmpty(), qPrintable(host.problems.join('\n')));
     }
 
     void themeFallsBack() {
@@ -788,6 +1041,34 @@ private slots:
             // A Material popup animates out: `opened` drops at once, `visible` after.
             QTest::keyClick(window, Qt::Key_Escape);
             QTRY_VERIFY(!help->property("visible").toBool());
+        });
+    }
+
+    void previewAsksForThePixelsItDraws() {
+        withWindow([](QQuickWindow *window, Backend &, Preview &preview, Theme &, auto) {
+            const double scale = window->effectiveDevicePixelRatio();
+            QCOMPARE(preview.picture->property("density").toDouble(), scale);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 11, 0)
+            // Only the window knows a fractional scale, so it is read there.
+            QQmlExpression own(qmlContext(preview.picture), preview.picture, "Window.window.devicePixelRatio");
+            QCOMPARE(own.evaluate().toDouble(), scale);
+#endif
+            QTest::keyClick(window, Qt::Key_Space);
+            QTRY_VERIFY(preview.live());
+            // The simulated camera draws exactly the picture asked of it:
+            // the pixels this monitor shows, at whatever scale, once the
+            // panel has made room for it.
+            auto *picture = qobject_cast<QQuickItem *>(preview.picture);
+            QVERIFY(picture);
+            const auto shown = [&] {
+                return QSize(qBound(160, qCeil(picture->width() * scale), 1440),
+                             qBound(90, qCeil(picture->height() * scale), 1080));
+            };
+            QTRY_COMPARE(picture->property("sourceSize").toSize(), shown());
+            QVERIFY(picture->width() > 200 && shown().width() < 1440);
+            window->resize(window->width() - 160, window->height());
+            QTRY_VERIFY(shown() != QSize());
+            QTRY_COMPARE(picture->property("sourceSize").toSize(), shown());
         });
     }
 

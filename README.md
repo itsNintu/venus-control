@@ -30,7 +30,7 @@ On Omarchy, open Venus once after installing or upgrading to register the webcam
 
 ### Build from source
 
-You need current stable Rust with Cargo, a C++17 compiler, CMake 3.21 or newer, pkg-config, libjpeg-turbo, libcurl and Qt 6 with Core, GUI, Network, QML, Quick, Quick Controls, Test and SVG support. Install the Qt Wayland plugin on Wayland. The release was built and tested with Qt 6.12 on Arch Linux. Package names vary on other distributions.
+You need current stable Rust with Cargo, a C++17 compiler, CMake 3.21 or newer, pkg-config, libjpeg-turbo, libcurl and Qt 6.8 or newer with Core, GUI, Network, QML, Quick, Quick Controls, Test and SVG support. Install the Qt Wayland plugin on Wayland. The release was built and tested with Qt 6.12 on Arch Linux. Package names vary on other distributions.
 
 On Arch, install the build dependencies. If you already manage Rust with rustup or mise, omit `rust` from the package list.
 

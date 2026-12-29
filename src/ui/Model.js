@@ -137,8 +137,11 @@ function unplugged(raw) {
   return parse(raw)?.event === "unplugged"
 }
 
+// A picture is a whole JPEG, from its first marker to its last. An Image
+// that cannot read its source writes that source, here the picture, to the log.
 function picture(line) {
-  if (typeof line !== "string" || line.length > 699053 || !line.startsWith("@/9j/")
-      || !/^@[A-Za-z0-9+/]+={0,2}$/.test(line)) return ""
+  if (typeof line !== "string" || line.length > 699053 || line.length % 4 !== 1 || !line.startsWith("@/9j/")
+      || !/^@[A-Za-z0-9+/]+={0,2}$/.test(line)
+      || !/(?:[Pfv/]\/Z|\/9k=|[DHLPTXbfjnrvz37/]\/2Q==)$/.test(line.slice(-6))) return ""
   return "data:image/jpeg;base64," + line.slice(1)
 }
