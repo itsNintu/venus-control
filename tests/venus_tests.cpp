@@ -633,6 +633,49 @@ private slots:
         QVERIFY2(host.problems.isEmpty(), qPrintable(host.problems.join('\n')));
     }
 
+    void clientGivesUpOnAProgramThatStopsAnswering() {
+        const auto state = sampleState();
+        QVERIFY(!state.isEmpty());
+        Hosted host;
+        QVERIFY2(host.client, qPrintable(host.component.errorString()));
+        host.patience(6000, 150);
+        host.run("client.begin()");
+        host.answers(state, 0);
+        // Nothing has been asked of it: it may say nothing for as long as it likes.
+        QTest::qWait(300);
+        QVERIFY(host.is("online") && !host.is("failed"));
+        // One that works through its requests is given time for each.
+        host.run("client.setValue('zoom', 2); client.setValue('zoom', 3); client.setValue('zoom', 4); client.send('modes')");
+        for (int seq = 1; seq < 4; ++seq) {
+            QTest::qWait(90);
+            host.answers(state, seq);
+        }
+        QVERIFY(!host.is("failed") && host.run("client.controls.zoom.cur").toInt() == 4);
+        host.answers(state, 4);
+        QTest::qWait(300);
+        QVERIFY(host.is("online") && !host.is("failed"));
+        QCOMPARE(host.run("client.controls.zoom.cur").toInt(), 1);
+        // One that repeats itself is not. The value it never took goes too.
+        host.run("client.setValue('zoom', 3)");
+        QCOMPARE(host.run("client.controls.zoom.cur").toInt(), 3);
+        for (int i = 0; i < 40 && !host.is("failed"); ++i) {
+            host.answers(state, 4);
+            QTest::qWait(25);
+        }
+        QVERIFY(host.is("failed") && !host.is("online"));
+        QCOMPARE(host.halts(), 1);
+        QVERIFY(host.run("client.controls.zoom === undefined").toBool());
+        QCOMPARE(host.client->property("error").toString(), QString("Camera controls unavailable. Press R to retry."));
+        // Closing in the middle of a request leaves the time a last write needs.
+        host.gone();
+        host.run("client.refresh()");
+        host.answers(state, 0);
+        host.run("client.setValue('zoom', 2); client.end()");
+        QTest::qWait(300);
+        QCOMPARE(host.halts(), 1);
+        QVERIFY2(host.problems.isEmpty(), qPrintable(host.problems.join('\n')));
+    }
+
     void clientSendsOnlyNumbers() {
         const auto state = sampleState();
         QVERIFY(!state.isEmpty());

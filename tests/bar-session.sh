@@ -163,6 +163,7 @@ ShellRoot {
             console.log("SESSION answer", ++answers, presets[0])
             // Close it and open it again before it has gone.
             if (Quickshell.env("REOPEN") && answers === 1) { end(); begin() }
+            else if (Quickshell.env("EDIT")) setValue("zoom", 2)
         }
         onFailedChanged: if (failed) console.log("SESSION failed", Date.now() - asked < 2500 ? "at once" : "in time")
         onRunningChanged: if (!running) console.log("SESSION gone")
@@ -176,7 +177,7 @@ broken() {
   { echo '#!/bin/bash'; cat; } > "$root/$name.bin/venusctl"
   chmod +x "$root/$name.bin/venusctl"
   : > "$log"
-  env -i HOME="$root/home" XDG_RUNTIME_DIR="$root/$name.run" PATH="$root/$name.bin" STATE="$root/state" REOPEN="${REOPEN-}" \
+  env -i HOME="$root/home" XDG_RUNTIME_DIR="$root/$name.run" PATH="$root/$name.bin" STATE="$root/state" REOPEN="${REOPEN-}" EDIT="${EDIT-}" \
     QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software "$quickshell" -p "$root/broken" --no-color > "$log" 2>&1 &
   shell=$!
   shift
@@ -209,6 +210,12 @@ printf '\n{"seq":'
 exec /usr/bin/sleep 60
 SH
 stall=$!
+# One state, and then no answer to anything.
+EDIT=1 broken silent 'answer 1 Büro 😀' 'failed in time' 'gone' <<'SH' &
+/usr/bin/cat "$STATE"
+exec /usr/bin/sleep 60
+SH
+silent=$!
 # Deaf to "close" and to being told to stop.
 REOPEN=1 broken deaf 'answer 1 Büro 😀' 'gone' 'answer 2 Büro 😀' <<'SH' &
 trap '' TERM
@@ -217,5 +224,5 @@ exec /usr/bin/sleep 60
 SH
 deaf=$!
 status=0
-for case in "$flood" "$stall" "$deaf"; do wait "$case" || status=1; done
+for case in "$flood" "$stall" "$silent" "$deaf"; do wait "$case" || status=1; done
 exit $status

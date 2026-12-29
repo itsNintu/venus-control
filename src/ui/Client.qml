@@ -19,6 +19,8 @@ Item {
     property bool closing: false
     property bool failed: false
     property int sequence: 0
+    // The last request the program is known to have read.
+    property int reached: 0
     property var values: ({})
     property var pending: null
     // Whether the program has sent a state since it was last started.
@@ -68,6 +70,7 @@ Item {
         }
         values = {}
         sequence = 0
+        reached = 0
         failed = false
         pending = null
         warned = false
@@ -77,6 +80,7 @@ Item {
     function end() {
         requested = false
         startup.stop()
+        answer.stop()
         held = []
         frame("")
         if (!running || closing) return
@@ -104,6 +108,7 @@ Item {
         return false
     }
     function post(request) {
+        if (!answer.running) answer.start()
         write(JSON.stringify(Object.assign({seq: ++sequence}, JSON.parse(request))))
     }
     function ready() {
@@ -161,8 +166,13 @@ Item {
             }
             return
         }
+        if (next.seq > reached) {
+            reached = next.seq
+            answer.restart()
+        }
         if (next.seq < sequence) return
         startup.stop()
+        answer.stop()
         const replaced = values.camera !== undefined && next.camera !== values.camera
         values = next
         pending = null
@@ -173,19 +183,21 @@ Item {
     }
     // The session is over until it is asked for again.
     function fail() {
+        answer.stop()
         values = {}
         pending = null
         held = []
         failed = true
         frame("")
     }
-    // The program can no longer be made sense of, or never said a word.
+    // The program can no longer be made sense of, or does not answer.
     function abandon() {
         if (requested && !closing) fail()
         if (running) halt()
     }
     function exited() {
         startup.stop()
+        answer.stop()
         farewell.stop()
         const asked = closing
         closing = false
@@ -198,6 +210,13 @@ Item {
     Timer {
         id: startup
         interval: 4500
+        onTriggered: client.abandon()
+    }
+    // The core says at once that it has read a request, however long the work
+    // takes. What is on show must not outlive one that has stopped listening.
+    Timer {
+        id: answer
+        interval: 6000
         onTriggered: client.abandon()
     }
     // A final camera write may still be finishing. Never wait on it for good.
