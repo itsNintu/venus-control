@@ -1102,9 +1102,10 @@ mod tests {
                 .position(|marker| marker == [0xff, 0xda])
                 .unwrap();
             damaged[scan + 10..scan + 12].copy_from_slice(&[0xff, 0xd7]);
-            // Blended down to the size it is shown at, and sent as decoded.
-            for want in [(560, 315), (640, 360)] {
-                let mut transcoder = Transcoder::new().unwrap();
+            // Blended down to the size it is shown at, sent as decoded, and
+            // blended down again: each time over the frame which came before.
+            let mut transcoder = Transcoder::new().unwrap();
+            for want in [(560, 315), (640, 360), (560, 315)] {
                 let before = transcoder.frame(&fmt, &good, want).unwrap().to_vec();
                 match transcoder.frame(&fmt, &damaged, want) {
                     Ok(picture) => assert!(picture == before, "{subsamp:?} at {want:?}"),
@@ -1451,6 +1452,26 @@ mod tests {
                     "{subsamp:?}: {value} at {along}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_picture_is_reduced_to_the_size_it_is_sent_at() {
+        // 61 rows are asked for and 62 are sent, colour being halved down the
+        // picture: all of its 100 rows go into those 62. Luma holds twice its
+        // row.
+        let mut transcoder = Transcoder::new().unwrap();
+        let luma: Vec<u8> = (0..4 * 100).map(|at| (at / 4 * 2) as u8).collect();
+        transcoder.pixels = [luma, vec![128; 2 * 4 * 50]].concat();
+        let size = transcoder.trim((4, 100), Subsamp::Sub1x2, (4, 61));
+        assert_eq!(size, Some((4, 62)));
+        for (at, &value) in transcoder.pixels[..4 * 62].iter().enumerate() {
+            let place = ((at / 4) as f64 + 0.5) * 100.0 / 62.0 - 0.5;
+            assert!(
+                (f64::from(value) - place * 2.0).abs() < 1.0,
+                "{value} in row {}",
+                at / 4
+            );
         }
     }
 
