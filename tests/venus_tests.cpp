@@ -1407,7 +1407,8 @@ private slots:
             auto *box = item(window->contentItem(), "cropRegion");
             auto *map = item(window->contentItem(), "cropMap");
             QVERIFY(box && map);
-            QTRY_VERIFY(qAbs(box->width() - map->width() / 2) < .1);
+            // The map is laid out a frame after the zoom first shows it.
+            QTRY_VERIFY(map->width() > 1 && qAbs(box->width() - map->width() / 2) < .1);
             auto center = [&] { return box->mapToItem(map, box->boundingRect().center()); };
             auto start = center();
 
@@ -1485,7 +1486,7 @@ private slots:
             auto x = [&] { return backend.controls()["crop"].toMap()["cx"].toInt(); };
             QVERIFY(!pad->isVisible());
             moveZoomSlider(window, backend, 2.);
-            QTRY_VERIFY(pad->isVisible() && pad->property("enabled").toBool());
+            QTRY_VERIFY(pad->isVisible() && pad->property("enabled").toBool() && map->width() > 1);
             click("cropRight");
             QVERIFY(x() > 1920);
             click("cropCenter");

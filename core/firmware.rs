@@ -3,7 +3,10 @@
 //! and is compared again after a device refresh.
 
 use crate::json;
-use curl::easy::{Easy2, Handler, List, WriteError};
+use curl::{
+    Version,
+    easy::{Easy2, Handler, List, WriteError},
+};
 use libc::{c_long, c_uint, c_void};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
@@ -222,13 +225,46 @@ fn decide(status: u32, content_type: &[u8], body: &[u8]) -> Listing {
     }
 }
 
+// The codings a reply may come in: those Qt asked for, of which this libcurl
+// decodes each one. Asking for one it cannot decode would only get a reply
+// that fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Codings {
+    zstd: bool,
+    brotli: bool,
+    zlib: bool,
+}
+
+impl Codings {
+    fn here() -> Self {
+        let able = Version::get();
+        Self {
+            zstd: able.feature_zstd(),
+            brotli: able.feature_brotli(),
+            zlib: able.feature_libz(),
+        }
+    }
+
+    // Their names in the order Qt gave them.
+    fn names(self) -> Vec<&'static str> {
+        [
+            ("zstd", self.zstd),
+            ("br", self.brotli),
+            ("gzip", self.zlib),
+            ("deflate", self.zlib),
+        ]
+        .into_iter()
+        .filter_map(|(name, able)| able.then_some(name))
+        .collect()
+    }
+}
+
 // Qt decodes a body whose coding is one of those it asked for and reads every
 // other body as it came. libcurl hands on what the last two names mean, and
 // decodes or refuses the rest, which is then not what Qt read.
-fn foreign(coding: &[u8]) -> bool {
-    let read = ["zstd", "br", "gzip", "deflate", "identity", "none"];
+fn foreign(coding: &[u8], asked: Codings) -> bool {
     let known = |name: &&str| coding.eq_ignore_ascii_case(name.as_bytes());
-    !coding.is_empty() && !read.iter().any(known)
+    !coding.is_empty() && !asked.names().iter().chain(&["identity", "none"]).any(known)
 }
 
 // The value of a header line which starts with this name and its colon.
@@ -241,16 +277,26 @@ fn field<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 
 #[derive(Default)]
 struct Reply {
+    asked: Codings,
     kind: Option<Vec<u8>>,
     coding: Vec<u8>,
     body: Vec<u8>,
     begun: bool,
 }
 
+impl Reply {
+    fn to(asked: Codings) -> Self {
+        Self {
+            asked,
+            ..Self::default()
+        }
+    }
+}
+
 impl Handler for Reply {
     fn write(&mut self, data: &[u8]) -> Result<usize, WriteError> {
         self.begun = true;
-        if foreign(&self.coding) {
+        if foreign(&self.coding, self.asked) {
             return Ok(data.len());
         }
         // Accepting less than was offered ends the transfer as a failure.
@@ -263,7 +309,7 @@ impl Handler for Reply {
 
     // A body which is not kept is not read past the limit either.
     fn progress(&mut self, _: f64, received: f64, _: f64, _: f64) -> bool {
-        !foreign(&self.coding) || received <= MAX_BYTES as f64
+        !foreign(&self.coding, self.asked) || received <= MAX_BYTES as f64
     }
 
     // From the head of the last reply: the first content type, which is the
@@ -271,7 +317,7 @@ impl Handler for Reply {
     // a body is not a head.
     fn header(&mut self, line: &[u8]) -> bool {
         if line.starts_with(b"HTTP/") {
-            *self = Reply::default();
+            *self = Reply::to(self.asked);
         } else if !self.begun {
             if let Some(kind) = field(line, b"content-type:") {
                 self.kind.get_or_insert_with(|| kind.to_vec());
@@ -284,6 +330,12 @@ impl Handler for Reply {
         }
         true
     }
+}
+
+// The header which asks for them, which is left out when there are none.
+fn accepted(asked: Codings) -> Option<String> {
+    let names = asked.names();
+    (!names.is_empty()).then(|| format!("Accept-Encoding: {}", names.join(", ")))
 }
 
 // The curl crate has no call for this option, so libcurl is asked directly.
@@ -300,7 +352,8 @@ fn secure(easy: &mut Easy2<Reply>) -> bool {
 }
 
 fn request() -> Result<Listing, curl::Error> {
-    let mut easy = Easy2::new(Reply::default());
+    let asked = Codings::here();
+    let mut easy = Easy2::new(Reply::to(asked));
     easy.url(CATALOGUE)?;
     if !secure(&mut easy) {
         return Ok(State::Offline.into());
@@ -311,23 +364,25 @@ fn request() -> Result<Listing, curl::Error> {
     easy.progress(true)?;
     // A compressed reply is decoded, whichever of these it uses.
     easy.accept_encoding("")?;
-    // The headers Qt sent, in its order. libcurl puts `Host` first by itself.
+    // The headers Qt sent. libcurl puts `Host` first and `Connection` last.
     let mut headers = List::new();
     for header in [
         "Accept: text/html",
         "Accept-Language: en",
         "Connection: Keep-Alive",
-        "Accept-Encoding: zstd, br, gzip, deflate",
         "User-Agent: Mozilla/5.0",
     ] {
         headers.append(header)?;
+    }
+    if let Some(codings) = accepted(asked) {
+        headers.append(&codings)?;
     }
     easy.http_headers(headers)?;
     let outcome = easy.perform();
     let status = easy.response_code()?;
     let reply = easy.get_ref();
     let kind = reply.kind.as_deref().unwrap_or_default();
-    if foreign(&reply.coding) {
+    if foreign(&reply.coding, asked) {
         // Of such a body only its length before decoding is known, and
         // whether all of it came.
         let lost =
@@ -597,8 +652,15 @@ mod tests {
         assert_eq!(other(""), State::Invalid);
     }
 
+    // A libcurl which decodes every coding Qt asked for, as Arch builds it.
+    const EVERY: Codings = Codings {
+        zstd: true,
+        brotli: true,
+        zlib: true,
+    };
+
     fn reply(head: &[&[u8]]) -> Reply {
-        let mut reply = Reply::default();
+        let mut reply = Reply::to(EVERY);
         for line in head {
             assert!(reply.header(line));
         }
@@ -635,7 +697,7 @@ mod tests {
         for coding in [
             "", "zstd", "br", "gzip", "deflate", "GZIP", "identity", "none",
         ] {
-            assert!(!foreign(coding.as_bytes()), "{coding}");
+            assert!(!foreign(coding.as_bytes(), EVERY), "{coding}");
         }
         for coding in [
             "x-gzip",
@@ -644,8 +706,40 @@ mod tests {
             "gzip, gzip",
             "gzip,identity",
         ] {
-            assert!(foreign(coding.as_bytes()), "{coding}");
+            assert!(foreign(coding.as_bytes(), EVERY), "{coding}");
         }
+    }
+
+    #[test]
+    fn only_codings_this_build_decodes_are_asked_for() {
+        assert_eq!(
+            accepted(EVERY).as_deref(),
+            Some("Accept-Encoding: zstd, br, gzip, deflate")
+        );
+        let plain = Codings {
+            zlib: true,
+            ..Codings::default()
+        };
+        assert_eq!(
+            accepted(plain).as_deref(),
+            Some("Accept-Encoding: gzip, deflate")
+        );
+        assert_eq!(accepted(Codings::default()), None);
+        // A reply in a coding which was not asked for is read as Qt read
+        // one: as it came, which is no listing.
+        for coding in ["br", "zstd"] {
+            assert!(foreign(coding.as_bytes(), plain), "{coding}");
+        }
+        assert!(!foreign(b"gzip", plain) && !foreign(b"identity", Codings::default()));
+        let mut other = Reply::to(plain);
+        assert!(other.header(b"HTTP/2 200 \r\n") && other.header(b"content-encoding: br\r\n"));
+        assert!(matches!(other.write(b"\x8b\x00\x80"), Ok(3)) && other.body.is_empty());
+        // A new head starts over without forgetting what was asked for.
+        assert!(other.header(b"HTTP/2 200 \r\n"));
+        assert_eq!(other.asked, plain);
+        // Without TLS every check would end as offline at once.
+        assert!(Version::get().feature_ssl());
+        assert_ne!(Codings::here(), Codings::default());
     }
 
     #[test]
@@ -674,7 +768,7 @@ mod tests {
     #[test]
     fn nothing_but_https() {
         // Refused before anything is opened, here or on a network.
-        let mut easy = Easy2::new(Reply::default());
+        let mut easy = Easy2::new(Reply::to(EVERY));
         easy.url("file:///dev/null").unwrap();
         assert!(secure(&mut easy));
         assert!(
