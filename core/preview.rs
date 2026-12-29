@@ -117,11 +117,14 @@ fn apart(plane: &Plane, size: (usize, usize), out: &mut [u8]) {
 }
 
 // Where an output sample falls among those it is made from: the first of
-// the two nearest, and how far it lies towards the second in 256ths.
-fn between(index: usize, from: usize, to: usize) -> (usize, u16) {
-    let place = ((2 * index as u64 + 1) * from as u64 * 128 / to as u64).saturating_sub(128);
-    let first = ((place / 256) as usize).min(from - 1);
-    let part = if first + 1 < from { place % 256 } else { 0 };
+// the two nearest, and how far it lies towards the second in 256ths. The
+// picture has `scale.0` samples for every `scale.1` it is to have, and the
+// plane `count` of its own.
+fn between(index: usize, scale: (usize, usize), count: usize) -> (usize, u16) {
+    let (from, to) = (scale.0 as u64, scale.1 as u64);
+    let place = ((2 * index as u64 + 1) * from * 128 / to).saturating_sub(128);
+    let first = ((place / 256) as usize).min(count - 1);
+    let part = if first + 1 < count { place % 256 } else { 0 };
     (first, part as u16)
 }
 
@@ -130,21 +133,28 @@ fn mix(first: u8, second: u8, part: u16) -> u8 {
 }
 
 // Make each output sample from the two nearest it across and down, as a
-// screen does when it draws a picture smaller. A plane of the same size is a
+// screen does when it draws a picture smaller. `scale` is the size of the
+// picture before and after, and every plane of it is reduced by that much,
+// whatever the plane holds: colour reaches past a picture which is not a
+// whole number of its samples wide or high. A plane of the same size is a
 // copy, and one of twice the size the average of each four to within a level.
 fn blend(
     plane: &[u8],
     stride: usize,
     extent: (usize, usize),
+    scale: ((usize, usize), (usize, usize)),
     size: (usize, usize),
     out: &mut [u8],
 ) {
-    let columns: Vec<_> = (0..size.0).map(|x| between(x, extent.0, size.0)).collect();
+    let (from, to) = scale;
+    let columns: Vec<_> = (0..size.0)
+        .map(|x| between(x, (from.0, to.0), extent.0))
+        .collect();
     // One row of the plane at the height of each output row, and its last
     // sample once more for the column which has no second.
     let mut level = vec![0; extent.0 + 1];
     for (y, row) in out.chunks_exact_mut(size.0).take(size.1).enumerate() {
-        let (first, part) = between(y, extent.1, size.1);
+        let (first, part) = between(y, (from.1, to.1), extent.1);
         let upper = &plane[first * stride..][..extent.0];
         let lower = &plane[(first + usize::from(part > 0)) * stride..][..extent.0];
         for ((value, &above), &below) in level.iter_mut().zip(upper).zip(lower) {
@@ -423,13 +433,14 @@ impl Transcoder {
         );
         let (luma, chroma) = self.pixels.split_at(from.y_width() * from.y_height());
         let (less, colour) = self.smaller.split_at_mut(small.0 * small.1);
-        blend(luma, from.y_width(), size, small, less);
+        let scale = (size, small);
+        blend(luma, from.y_width(), size, scale, small, less);
         if subsamp != Subsamp::Gray {
             let (wide, part) = (from.uv_size(), to.uv_size());
             let (blue, red) = chroma.split_at(wide.0 * wide.1);
             let (bluer, redder) = colour.split_at_mut(part.0 * part.1);
-            blend(blue, wide.0, wide, part, bluer);
-            blend(red, wide.0, wide, part, redder);
+            blend(blue, wide.0, wide, scale, part, bluer);
+            blend(red, wide.0, wide, scale, part, redder);
         }
         mem::swap(&mut self.pixels, &mut self.smaller);
         Some(small)
@@ -1284,33 +1295,49 @@ mod tests {
             &mut out[..4],
         );
         assert_eq!(out[..4], [18, 22, 50, 54]);
+        // Four samples to a row of ten bytes: a row starts where the plane
+        // says, not where the samples before it ended.
+        let long: Vec<u8> = (0..20).collect();
+        let spaced = Plane {
+            data: &long,
+            stride: 10,
+            first: 1,
+            step: 2,
+        };
+        shrink(&spaced, (1, 1), (4, 2), &mut out[..8]);
+        assert_eq!(out[..8], [1, 3, 5, 7, 11, 13, 15, 17]);
     }
 
     #[test]
     fn planes_are_blended_to_any_size() {
+        // A plane which is the whole of its picture.
+        type Size = (usize, usize);
+        let whole = |plane: &[u8], stride: usize, extent: Size, size: Size, out: &mut [u8]| {
+            blend(plane, stride, extent, (extent, size), size, out)
+        };
         let data: Vec<u8> = (0..64).collect();
         let mut out = [0u8; 64];
-        blend(&data, 8, (8, 8), (8, 8), &mut out);
+        whole(&data, 8, (8, 8), (8, 8), &mut out);
         assert_eq!(out[..], data[..]);
-        blend(&data, 8, (8, 8), (4, 4), &mut out[..16]);
+        whole(&data, 8, (8, 8), (4, 4), &mut out[..16]);
         assert_eq!(out[..8], [5, 7, 9, 11, 21, 23, 25, 27]);
         // Only what the plane holds is read, whatever lies beside it.
-        blend(&data, 8, (6, 2), (3, 1), &mut out[..3]);
+        whole(&data, 8, (6, 2), (3, 1), &mut out[..3]);
         assert_eq!(out[..3], [5, 7, 9]);
         // Three samples from four lie a sixth, a half and five sixths of the
         // way along.
-        blend(&[0, 30, 60, 90], 4, (4, 1), (3, 1), &mut out[..3]);
+        whole(&[0, 30, 60, 90], 4, (4, 1), (3, 1), &mut out[..3]);
         assert_eq!(out[..3], [5, 45, 85]);
-        blend(&[0, 30, 60, 90], 1, (1, 4), (1, 3), &mut out[..3]);
+        whole(&[0, 30, 60, 90], 1, (1, 4), (1, 3), &mut out[..3]);
         assert_eq!(out[..3], [5, 45, 85]);
         // A level plane stays level and a ramp keeps rising from one end of
         // the plane to the other, at every size.
         let ramp: Vec<u8> = (0..48 * 48).map(|at| (at % 48 * 5) as u8).collect();
         for side in 1..=48 {
             let mut out = vec![0u8; side * side];
-            blend(&[77; 48 * 48], 48, (48, 48), (side, side), &mut out);
+            whole(&[77; 48 * 48], 48, (48, 48), (side, side), &mut out);
             assert!(out.iter().all(|&value| value == 77), "{side}");
-            blend(&ramp, 48, (48, 48), (side, side), &mut out);
+            whole(&ramp, 48, (48, 48), (side, side), &mut out);
             for row in out.chunks_exact(side) {
                 assert!(row.is_sorted(), "{side}: {row:?}");
                 assert_eq!(row, &out[..side]);
@@ -1318,6 +1345,76 @@ mod tests {
             let share = 48usize.div_ceil(side) as i32 * 5;
             let (first, last) = (i32::from(out[0]), i32::from(out[side - 1]));
             assert!(first <= share && last >= 235 - share, "{side}");
+        }
+    }
+
+    #[test]
+    fn planes_of_odd_size_are_each_reduced_from_their_own() {
+        let mut transcoder = Transcoder::new().unwrap();
+        for subsamp in [
+            Subsamp::Sub2x2,
+            Subsamp::Sub2x1,
+            Subsamp::Sub1x2,
+            Subsamp::Sub4x1,
+            Subsamp::Sub1x4,
+        ] {
+            let from = YuvImage {
+                pixels: (),
+                width: 37,
+                align: 1,
+                height: 23,
+                subsamp,
+            };
+            let (wide, tall) = from.y_size();
+            let (across, down) = from.uv_size();
+            // Luma of one shade and its padding of another, then each colour
+            // of its own.
+            let mut planes = vec![99u8; wide * tall];
+            for row in planes.chunks_exact_mut(wide).take(23) {
+                row[..37].fill(10);
+            }
+            planes.extend(vec![20; across * down]);
+            planes.extend(vec![30; across * down]);
+            transcoder.pixels = planes;
+            let size = transcoder.trim((37, 23), subsamp, (20, 12));
+            assert_eq!(size, Some((20, 12)), "{subsamp:?}");
+            let (luma, colour) = transcoder.pixels.split_at(20 * 12);
+            let (blue, red) = colour.split_at(colour.len() / 2);
+            assert!(luma.iter().all(|&value| value == 10), "{subsamp:?}");
+            assert!(blue.iter().all(|&value| value == 20), "{subsamp:?}");
+            assert!(red.iter().all(|&value| value == 30), "{subsamp:?}");
+        }
+    }
+
+    #[test]
+    fn colour_is_reduced_by_as_much_as_luma() {
+        // A picture 161 samples wide has 41 of colour, which reach three
+        // samples past it, and so has one 161 samples high. Each colour
+        // sample holds six times its place along that side.
+        let mut transcoder = Transcoder::new().unwrap();
+        for (subsamp, size, need) in [
+            (Subsamp::Sub4x1, (161, 8), (124, 6)),
+            (Subsamp::Sub1x4, (8, 161), (6, 124)),
+        ] {
+            let across = subsamp == Subsamp::Sub4x1;
+            let (wide, tall) = if across { (41, 8) } else { (8, 41) };
+            let ramp: Vec<u8> = (0..wide * tall)
+                .map(|at| if across { at % wide } else { at / wide })
+                .map(|place| (place * 6) as u8)
+                .collect();
+            transcoder.pixels = [vec![0; 164 * 8], ramp.clone(), ramp].concat();
+            assert_eq!(transcoder.trim(size, subsamp, need), Some(need));
+            // Now 31 samples of colour along that side, in rows of 31 or of 6.
+            let colour = &transcoder.pixels[need.0 * need.1..];
+            assert_eq!(colour.len(), 2 * 31 * 6);
+            for (at, &value) in colour.iter().enumerate() {
+                let along = if across { at % 31 } else { at / 6 % 31 };
+                let place = (along as f64 + 0.5) * 161.0 / 124.0 - 0.5;
+                assert!(
+                    (f64::from(value) - place * 6.0).abs() < 1.0,
+                    "{subsamp:?}: {value} at {along}"
+                );
+            }
         }
     }
 
