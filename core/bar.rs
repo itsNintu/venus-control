@@ -1291,6 +1291,13 @@ esac
         let start = Instant::now();
         assert!(Lock::acquire(&path, Duration::from_millis(250)).is_none());
         assert!(start.elapsed() >= Duration::from_millis(250));
+        // However long it is held: age alone lets nobody take it away.
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(31))
+            .unwrap();
+        drop(file);
+        assert!(Lock::acquire(&path, Duration::ZERO).is_none());
+        assert_eq!(fs::read(&path).unwrap(), Owner::current().write());
         drop(lock);
         assert!(!Path::new(&path).exists());
         assert!(Lock::acquire(&path, Duration::ZERO).is_some());
@@ -1688,13 +1695,15 @@ esac
         elsewhere(place(&program, &stub, true));
         elsewhere(place(&program, "", false));
         elsewhere(place(&desk.folder.path("opt/bin/venusctl"), &stub, false));
-        fs::remove_file(desk.folder.path("stub/omarchy-shell")).unwrap();
-        elsewhere(place(&program, &stub, false));
+        for command in ["omarchy", "omarchy-shell"] {
+            let file = desk.folder.path(&format!("stub/{command}"));
+            fs::rename(&file, desk.folder.path("aside")).unwrap();
+            elsewhere(place(&program, &stub, false));
+            fs::rename(desk.folder.path("aside"), &file).unwrap();
+        }
         assert!(desk.log().is_empty() && !Path::new(&desk.folder.path("home")).exists());
 
         let bar = &desk.bar;
-        fs::write(desk.folder.path("stub/omarchy-shell"), STUB).unwrap();
-        permit(&desk.folder.path("stub/omarchy-shell"), 0o755);
         fs::create_dir_all(folder(&bar.marker)).unwrap();
         let lock = Lock::acquire(&format!("{}.lock", bar.marker), Duration::ZERO).unwrap();
         let start = Instant::now();
